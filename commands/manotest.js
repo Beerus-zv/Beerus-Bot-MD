@@ -1,5 +1,5 @@
 import { OWNER_NUM, esOwnerMsg, pnParaLid } from '../lib/owner.js'
-import { destinoDeEntrega, enviarSoloA, modoEntrega, renderizarTarjeta } from '../lib/mano-grupo.js'
+import { destinoDeEntrega, enviarSoloA, modoEntrega } from '../lib/mano-grupo.js'
 import { esGrupo } from '../lib/grupo.js'
 import { log } from '../lib/logger.js'
 
@@ -7,12 +7,12 @@ import { log } from '../lib/logger.js'
  * Diagnóstico de la entrega dirigida (solo owner).
  *
  * Uso, dentro del grupo donde se juega:
- *   `.manotest`   manda una tarjeta de prueba cifrada solo para vos
+ *   `.manotest`   manda una mano de prueba cifrada solo para vos
  *
  * Sirve para separar las dos cosas que se ven igual desde el chat: el envío
- * dirigido falla, o el envío dirigido sale y el servidor lo descarta. Si la
- * tarjeta aparece, el camino funciona; si no aparece y el log no tiene error,
- * el servidor la tiró.
+ * dirigido falla, o el envío dirigido sale y el servidor lo descarta. Si el
+ * mensaje aparece, el camino funciona; si no aparece y el log no tiene error,
+ * el servidor lo tiró.
  *
  * Si el que escribe no se reconoce como owner, la respuesta trae sus
  * identificadores y el número configurado. En un grupo LID el remitente llega
@@ -53,31 +53,26 @@ export default async ({ sock, jid, msg, sender, args = [] }) => {
   }
 
   await sock.sendMessage(jid, {
-    text: '🎴 Probando la entrega dirigida. Si en unos segundos no ves una tarjeta que solo ves vos, el servidor la descartó.',
+    text: '🎴 Probando la entrega dirigida. Si en unos segundos no ves una mano que solo ves vos, el servidor la descartó.',
     quoted: citar,
   })
 
   try {
     const destino = await destinoDeEntrega(sock, jid, sender)
-    const imagen = await renderizarTarjeta({
-      titulo: 'Prueba de entrega',
-      subtitulo: `modo ${modoEntrega()}`,
-      lineas: ['Si ves esta tarjeta,', 'el envío dirigido funciona.'],
-      pie: 'Nadie más en el grupo debería verla',
-    })
+    const texto = [
+      '🃏 *Prueba de entrega*',
+      '_Si ves este mensaje, el envío dirigido funciona._',
+      '',
+      '• Nadie más en el grupo debería verlo',
+      `• Modo: ${modoEntrega()}`,
+      '',
+      '_este mensaje solo es visible para ti_',
+    ].join('\n')
 
     const inicio = Date.now()
-    const id = await enviarSoloA(
-      sock,
-      jid,
-      destino.jid,
-      {
-        image: imagen,
-        caption: '🎴 *Prueba* — esta tarjeta debería verla solo quien la pidió.',
-        mimetype: 'image/png',
-      },
-      { direccionamiento: destino.direccionamiento }
-    )
+    const id = await enviarSoloA(sock, jid, destino.jid, { text: texto }, {
+      direccionamiento: destino.direccionamiento,
+    })
 
     await sock.sendMessage(jid, {
       text: [
@@ -89,7 +84,7 @@ export default async ({ sock, jid, msg, sender, args = [] }) => {
         `Id: \`${id}\``,
         `Tardó ${Date.now() - inicio} ms`,
         '',
-        '_Si la tarjeta no aparece, el servidor descartó el paquete: mirá el log, no va a haber error. Cambiá a `UNO_ENTREGA=ver-una-vez`._',
+        '_Si la mano no aparece, el servidor descartó el paquete: mirá el log, no va a haber error. Cambiá a `UNO_ENTREGA=privado`._',
       ].join('\n'),
       quoted: citar,
     })

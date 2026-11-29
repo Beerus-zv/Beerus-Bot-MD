@@ -1636,7 +1636,7 @@ seccion('Manos en el grupo')
         lineas: ['7 rojo'],
       })
       const alJugador = entregas.some(
-        (e) => e.jid === '5511888888888@s.whatsapp.net' && e.contenido.image
+        (e) => e.jid === '5511888888888@s.whatsapp.net' && typeof e.contenido.text === 'string'
       )
       const alGrupo = entregas.some((e) => e.jid === '120363000000000000@g.us')
       if (salio && alJugador && !alGrupo) {
@@ -1721,74 +1721,68 @@ seccion('Manos en el grupo')
     mal('la mano se pierde cuando falla el envío dirigido', `salidos=${salidos.length}`)
   }
 
-  // La tarjeta tiene que salir como PNG de verdad, con el texto dibujado
-  const png = await modulo.renderizarTarjeta({
+  // La mano va como texto: ni imagen ni tarjeta dibujada
+  const manoTexto = modulo.textoDeMano({
     titulo: 'UNO · tu mano',
-    subtitulo: '3 cartas',
+    subtitulo: '3 cartas · turno tuyo',
     lineas: ['R7  Rojo 7', 'AS  Azul Salta'],
     pie: 'Jugá con /uno R7',
+    nota: 'Carta superior: 9 azul',
+    mencion: '@5511888888888',
   })
-  const esPng = png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-  const info = await sharp(png).metadata()
-  if (esPng && info.format === 'png' && info.width === 760 && info.height > 200) {
-    ok(`la tarjeta sale PNG ${info.width}x${info.height}`)
-  } else {
-    mal('la tarjeta no es un PNG valido', `${info.format} ${info.width}x${info.height}`)
-  }
 
-  // Fuentes: sin fontconfig el SVG se rasteriza igual pero sin una sola letra
-  const fuentes = await import('./lib/fuentes.js')
-  if (typeof fuentes.asegurarFuentes === 'function' && typeof fuentes.directoriosDeFuentes === 'function') {
-    ok('lib/fuentes.js prepara fontconfig antes de dibujar')
-  } else {
-    mal('falta lib/fuentes.js: la tarjeta saldria en blanco en un contenedor sin fuentes')
-  }
+  const tieneTodo =
+    manoTexto.includes('UNO · tu mano') &&
+    manoTexto.includes('@5511888888888') &&
+    manoTexto.includes('3 cartas · turno tuyo') &&
+    manoTexto.includes('Carta superior: 9 azul') &&
+    manoTexto.includes('• R7  Rojo 7') &&
+    manoTexto.includes('• AS  Azul Salta') &&
+    manoTexto.includes('Jugá con /uno R7') &&
+    manoTexto.includes('este mensaje solo es visible para ti')
 
-  const envPrevio = process.env.FONTCONFIG_FILE
-  try {
-    delete process.env.FONTCONFIG_FILE
-    fuentes.reiniciarFuentes()
-    const estado = fuentes.asegurarFuentes()
-    const forma = typeof estado?.ok === 'boolean' && typeof estado?.motivo === 'string' && Array.isArray(estado?.directorios)
-    if (forma) ok('asegurarFuentes devuelve un estado con motivo y directorios')
-    else mal('asegurarFuentes no devuelve un estado util', JSON.stringify(estado))
+  if (tieneTodo) ok('la mano se arma como mensaje de texto con todas sus partes')
+  else mal('al texto de la mano le falta una parte', JSON.stringify(manoTexto))
 
-    if (estado.ok && process.env.FONTCONFIG_FILE) {
-      ok('con fuentes en la maquina deja FONTCONFIG_FILE apuntando a la configuracion')
-    } else if (!estado.ok && !process.env.FONTCONFIG_FILE) {
-      ok('sin fuentes no inventa una configuracion y explica el motivo')
-    } else {
-      mal('el estado de fuentes no coincide con el entorno', JSON.stringify(estado))
+  if (!/\.(png|jpe?g|webp)/i.test(manoTexto)) ok('la mano no depende de ninguna imagen')
+  else mal('el texto de la mano menciona una imagen')
+
+  // La entrega no puede volver a dibujar una tarjeta
+  const dibujo = ['renderizarTarjeta', 'tarjetaSvg', 'sharp(', 'image:', 'mimetype']
+  const dibujos = dibujo.filter((n) => fuente.includes(n))
+  if (!dibujos.length) ok('lib/mano-grupo.js no dibuja ni adjunta imagenes')
+  else mal('la entrega de manos sigue armando una imagen', dibujos.join(', '))
+
+  if (fuente.includes('{ text: texto }')) ok('la mano dirigida viaja como mensaje de texto')
+  else mal('la mano dirigida no se manda como texto')
+
+  // El sobre de texto: extendedTextMessage, no un adjunto
+  {
+    const sobres = []
+    const sockTexto = {
+      user: { id: '5511999999999:1@s.whatsapp.net' },
+      relayMessage: async (jid, mensaje, opciones) => {
+        sobres.push({ jid, mensaje, opciones })
+      },
     }
-
-    const otraVez = fuentes.asegurarFuentes()
-    if (otraVez === estado) ok('la preparacion de fuentes se hace una sola vez')
-    else mal('asegurarFuentes vuelve a trabajar en cada llamada')
-  } finally {
-    if (envPrevio === undefined) delete process.env.FONTCONFIG_FILE
-    else process.env.FONTCONFIG_FILE = envPrevio
-    fuentes.reiniciarFuentes()
-  }
-
-  // La tarjeta con texto tiene que medir tinta; una vacia no
-  if (typeof modulo.tarjetaTieneTexto === 'function') {
-    const conTexto = await modulo.tarjetaTieneTexto(png)
-    const vacia = await modulo.renderizarTarjeta({ titulo: '', lineas: [], pie: '' })
-    const sinTexto = await modulo.tarjetaTieneTexto(vacia)
-    if (conTexto && !sinTexto) {
-      ok('la tarjeta con texto se distingue de una tarjeta en blanco')
-    } else {
-      mal('no se distingue una tarjeta en blanco', `conTexto=${conTexto} sinTexto=${sinTexto}`)
-    }
-  } else {
-    mal('falta tarjetaTieneTexto: una tarjeta en blanco pasaria por buena')
-  }
-
-  // Y si la tarjeta sale en blanco, la mano tiene que ir como texto
-  if (fuente.includes('textoMano') && fuente.includes('tarjetaTieneTexto')) {
-    ok('si no hay fuentes la mano cae a texto en vez de una imagen vacia')
-  } else {
-    mal('no hay salida por texto cuando la tarjeta sale vacia')
+    const id = await modulo.enviarSoloA(
+      sockTexto,
+      '120363000000000000@g.us',
+      '5511888888888@s.whatsapp.net',
+      { text: 'hola *mano*' },
+      { direccionamiento: 'pn' }
+    )
+    const sobre = sobres[0]
+    const tipo = sobre ? Object.keys(sobre.mensaje).find((k) => k.endsWith('Message')) : null
+    const okTexto =
+      Boolean(id) &&
+      tipo === 'extendedTextMessage' &&
+      sobre.mensaje.extendedTextMessage?.text === 'hola *mano*' &&
+      sobre.opciones.participant?.jid === '5511888888888@s.whatsapp.net' &&
+      sobre.opciones.additionalAttributes?.addressing_mode === 'pn' &&
+      Boolean(sobre.opciones.additionalAttributes?.phash)
+    if (okTexto) ok('el sobre de texto sale como extendedTextMessage cifrado para uno')
+    else mal('el sobre de texto no tiene la forma esperada', JSON.stringify(tipo))
   }
 
   // Ninguno de los dos juegos puede volver a escribir por privado
