@@ -1441,13 +1441,100 @@ seccion('Manos en el grupo')
   if (typeof modulo.enviarManoEnGrupo === 'function') ok('lib/mano-grupo.js exporta enviarManoEnGrupo')
   else mal('lib/mano-grupo.js no exporta enviarManoEnGrupo')
 
-  if (fuente.includes('viewOnce: true')) ok('la mano viaja como mensaje de ver una vez')
-  else mal('la mano no se manda con viewOnce')
+  if (fuente.includes('viewOnce: true')) ok('queda el camino de ver una vez como respaldo')
+  else mal('la mano no se puede mandar con viewOnce')
 
   if (fuente.includes('AVISO_PRIVADO') && fuente.includes('este mensaje solo es visible para ti')) {
     ok('el pie avisa que el mensaje solo lo ve su dueno')
   } else {
     mal('falta el aviso "este mensaje solo es visible para ti"')
+  }
+
+  // Entrega dirigida: el sobre va al grupo, el cifrado va a una sola persona
+  if (typeof modulo.enviarSoloA === 'function' && typeof modulo.jidDeEntrega === 'function') {
+    ok('lib/mano-grupo.js expone la entrega dirigida')
+  } else {
+    mal('falta enviarSoloA / jidDeEntrega')
+  }
+
+  if (fuente.includes('participant: { jid: destino, count: 1 }')) {
+    ok('el envío dirigido pasa participant a relayMessage')
+  } else {
+    mal('el envío dirigido no usa la rama participant de relayMessage')
+  }
+
+  // El modo se elige por entorno y lo desconocido cae al dirigido
+  const previo = process.env.UNO_ENTREGA
+  try {
+    delete process.env.UNO_ENTREGA
+    if (modulo.modoEntrega() === 'grupo-privado') ok('por defecto la mano se cifra solo para su dueno')
+    else mal('el modo por defecto no es la entrega dirigida')
+
+    process.env.UNO_ENTREGA = 'ver-una-vez'
+    if (modulo.modoEntrega() === 'ver-una-vez') ok('UNO_ENTREGA=ver-una-vez vuelve al camino viejo')
+    else mal('UNO_ENTREGA no cambia el modo')
+
+    process.env.UNO_ENTREGA = 'lo-que-sea'
+    if (modulo.modoEntrega() === 'grupo-privado') ok('un valor desconocido no rompe: cae al dirigido')
+    else mal('un valor desconocido de UNO_ENTREGA deja el juego sin modo')
+  } finally {
+    if (previo === undefined) delete process.env.UNO_ENTREGA
+    else process.env.UNO_ENTREGA = previo
+  }
+
+  // Un grupo con direccionamiento LID tiene que resolverse al LID del jugador
+  const sockLid = {
+    user: { id: '5511999999999:1@s.whatsapp.net' },
+    groupMetadata: async () => ({
+      addressingMode: 'lid',
+      participants: [
+        { id: '111111@lid', lid: '111111@lid', phoneNumber: '5511888888888@s.whatsapp.net' },
+      ],
+    }),
+  }
+  const destinoLid = await modulo.jidDeEntrega(sockLid, '120363000000000000@g.us', '5511888888888@s.whatsapp.net')
+  if (destinoLid === '111111@lid') ok('en un grupo LID el sobre va al LID del jugador')
+  else mal('el grupo LID no resuelve el destino', String(destinoLid))
+
+  const sockPn = {
+    user: { id: '5511999999999:1@s.whatsapp.net' },
+    groupMetadata: async () => ({ addressingMode: 'pn', participants: [] }),
+  }
+  const destinoPn = await modulo.jidDeEntrega(sockPn, '120363000000000000@g.us', '5511888888888@s.whatsapp.net')
+  if (destinoPn === '5511888888888@s.whatsapp.net') ok('en un grupo normal el sobre va al telefono del jugador')
+  else mal('el grupo normal no resuelve el destino', String(destinoPn))
+
+  // Si el envío dirigido falla, la mano tiene que salir igual como ver una vez
+  const salidos = []
+  const sockRoto = {
+    user: { id: '5511999999999:1@s.whatsapp.net' },
+    waUploadToServer: async () => ({
+      mediaUrl: 'https://mmg.whatsapp.net/falso',
+      directPath: '/falso',
+      mediaKey: Buffer.alloc(32),
+      fileEncSha256: Buffer.alloc(32),
+      fileSha256: Buffer.alloc(32),
+      fileLength: 1024,
+    }),
+    groupMetadata: async () => ({ addressingMode: 'pn', participants: [] }),
+    relayMessage: async () => {
+      throw new Error('sin sesion')
+    },
+    sendMessage: async (_jid, contenido) => {
+      salidos.push(contenido)
+    },
+  }
+  const entrego = await modulo.enviarManoEnGrupo({
+    sock: sockRoto,
+    grupo: '120363000000000000@g.us',
+    jugador: '5511888888888@s.whatsapp.net',
+    titulo: 'Tu mano',
+    lineas: ['7 rojo'],
+  })
+  if (entrego && salidos.length === 1 && salidos[0].viewOnce === true) {
+    ok('si el dirigido falla, la mano cae a ver una vez sin perderse')
+  } else {
+    mal('la mano se pierde cuando falla el envío dirigido', `salidos=${salidos.length}`)
   }
 
   // La tarjeta tiene que salir como PNG de verdad, con el texto dibujado

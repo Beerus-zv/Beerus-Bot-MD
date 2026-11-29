@@ -88,6 +88,7 @@ Por dentro hay tres piezas: un enrutador de mensajes, un registro de comandos y 
 - **Póker Texas hold'em** con mesas, botes y apuestas.
 - Ahorcado, ta-te-ti, adivinar el número, sopa de letras, verdad o reto.
 - Las jugadas se entregan **por privado** cuando el juego lo pide (`lib/privado.js`), resolviendo el LID del jugador a número real.
+- **La mano no sale del grupo**: UNO y póker dibujan la tarjeta como PNG y la entregan cifrada solo para su dueño, con el sobre dirigido al chat del grupo (`relayMessage` con `participant`). Los demás integrantes nunca reciben ese paquete. `UNO_ENTREGA=ver-una-vez` vuelve al envoltorio clásico, que llega a todos y cualquiera puede abrir primero.
 
 ### Grupos y moderación
 
@@ -424,6 +425,7 @@ node iniciar.js --no-update # arrancar sin actualizador
 | `YTDLP_COOKIES` | Ruta a un `cookies.txt` en formato Netscape |
 | `API_DESCARGAS` | Resolvedor externo de descargas (opcional) |
 | `API_DESCARGAS_CLAVE` | Clave del resolvedor, viaja como `x-api-key` |
+| `UNO_ENTREGA` | Entrega de manos: `grupo-privado` (por defecto) o `ver-una-vez` |
 
 **Formato de la consola:** cada línea lleva hora y tipo (`MSG` entrante, `CMD` comando, `OUT` enviado, `SEC` seguridad, `SYS` sistema, `WARN` aviso, `ERR` error, `SUB` sub-bot). Un comando abre con `┌` y cierra con `└` y su duración, así se sigue aunque el bot mande mensajes en el medio. Al arrancar se imprime una caja con el nombre, los prefijos, la versión de Node y la del bot.
 
