@@ -1815,6 +1815,21 @@ seccion('Manos en el grupo')
   const dibujos = dibujo.filter((n) => fuente.includes(n))
   if (!dibujos.length) ok('lib/mano-grupo.js no dibuja ni adjunta imagenes')
   else mal('la entrega de manos sigue armando una imagen', dibujos.join(', '))
+  // `.manotest` sirve para identificar que camino usa otro bot: manda las tres
+  // variantes numeradas para poder compararlas de un vistazo
+  {
+    const manotest = leer('commands/manotest.js')
+    const modos = ['privado', 'grupo', 'ver-una-vez']
+    const losTiene = modos.every((m) => manotest.includes(`${m}`))
+    if (losTiene) ok('manotest conoce las tres variantes de entrega')
+    else mal('manotest no cubre las tres variantes')
+
+    if (manotest.includes('viewOnce: true') && manotest.includes('enviarSoloA') && manotest.includes('jidPrivado')) {
+      ok('manotest manda una variante por cada camino, no solo la configurada')
+    } else {
+      mal('manotest no ejercita los tres caminos')
+    }
+  }
 
   if (fuente.includes('{ text: texto }')) ok('la mano dirigida viaja como mensaje de texto')
   else mal('la mano dirigida no se manda como texto')

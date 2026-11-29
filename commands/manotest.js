@@ -4,17 +4,34 @@ import { jidPrivado } from '../lib/privado.js'
 import { esGrupo } from '../lib/grupo.js'
 import { log } from '../lib/logger.js'
 
+/** Las tres formas en que WhatsApp puede llevar la mano a un jugador */
+const MODOS = ['privado', 'grupo', 'ver-una-vez']
+
+/** Texto de la mano de prueba, con el número de la variante */
+function manoDePrueba(n, sender) {
+  const quien = `@${String(sender || '').split('@')[0].split(':')[0]}`
+  return textoDeMano({
+    titulo: `Prueba ${n} de ${MODOS.length}`,
+    subtitulo: `variante ${MODOS[n - 1]}`,
+    lineas: ['Si lees esto, esta variante llega', 'Nadie más en el grupo debería verla'],
+    pie: 'Nada que jugar: es una prueba',
+    mencion: quien,
+  })
+}
+
 /**
  * Diagnóstico de la entrega de manos (solo owner).
  *
  * Uso, dentro del grupo donde se juega:
- *   `.manotest`   entrega una mano de prueba por el camino configurado
+ *   `.manotest`              manda las tres variantes numeradas
+ *   `.manotest privado`      solo el chat directo
+ *   `.manotest grupo`        solo el sobre dirigido al grupo
+ *   `.manotest ver-una-vez`  solo el envoltorio de ver una vez
  *
- * Sirve para separar las dos cosas que se ven igual desde el chat: el envío
- * falla, o el envío sale y WhatsApp lo descarta. En `grupo-privado` el envío
- * siempre resuelve sin error y el mensaje nunca aparece: no existe entrega
- * privada dentro de un grupo. En `privado` el mensaje o llega o el envío falla,
- * y el fallo es el que se reporta.
+ * Con las tres numeradas se puede comparar de un vistazo: la que se parezca a
+ * la de otro bot dice qué camino usa ese bot. Si la mano llega en la 1 y no en
+ * las otras dos, el camino es el privado. Si llega en la 3 con aviso de "solo
+ * es visible para ti", el camino es el envoltorio de ver una vez.
  *
  * Si el que escribe no se reconoce como owner, la respuesta trae sus
  * identificadores y el número configurado. En un grupo LID el remitente llega
@@ -54,97 +71,65 @@ export default async ({ sock, jid, msg, sender, args = [] }) => {
     return
   }
 
-  const modo = modoEntrega()
+  const pedido = String(args[0] || '').trim().toLowerCase()
+  const cuales = pedido
+    ? MODOS.includes(pedido)
+      ? [pedido]
+      : null
+    : MODOS
 
-  const texto = textoDeMano({
-    titulo: 'Prueba de entrega',
-    subtitulo: `modo ${modo}`,
-    lineas: ['Si lees esto, tu mano llega', 'Nadie más en el grupo la ve'],
-    pie: 'Nada que jugar: es una prueba',
-    mencion: `@${String(sender || '').split('@')[0].split(':')[0]}`,
-  })
-
-  const inicio = Date.now()
-
-  if (modo === 'privado') {
-    try {
-      const destino = await jidPrivado(sock, jid, sender)
-      await sock.sendMessage(destino, { text: texto })
-      await sock.sendMessage(jid, {
-        text: [
-          '✅ La mano salió al privado.',
-          '',
-          `Destino: \`${destino}\``,
-          `Modo: \`${modo}\``,
-          `Tardó ${Date.now() - inicio} ms`,
-          '',
-          '_Mirá el chat directo con el bot: la mano tiene que estar ahí._',
-        ].join('\n'),
-        quoted: citar,
-      })
-    } catch (err) {
-      log.error('Error en comando .manotest', err)
-      await sock.sendMessage(jid, {
-        text: [
-          '❌ No se pudo entregar al privado.',
-          '',
-          `\`${err?.message || err}\``,
-          '',
-          '_WhatsApp solo deja escribirte si ya abriste el chat con el bot una vez._',
-        ].join('\n'),
-        quoted: citar,
-      })
-    }
-    return
-  }
-
-  if (modo === 'grupo-privado') {
-    try {
-      const destino = await destinoDeEntrega(sock, jid, sender)
-      const id = await enviarSoloA(sock, jid, destino.jid, { text: texto }, {
-        direccionamiento: destino.direccionamiento,
-      })
-      await sock.sendMessage(jid, {
-        text: [
-          '⚠️ El sobre dirigido salió, pero eso no significa que llegue.',
-          '',
-          `Destino: \`${destino.jid}\``,
-          `Direccionamiento: \`${destino.direccionamiento}\``,
-          `Id: \`${id}\``,
-          `Tardó ${Date.now() - inicio} ms`,
-          '',
-          '_WhatsApp no tiene entrega privada dentro de un grupo: descarta el paquete sin devolver error. Si no aparece, no es un fallo del bot. Cambiá a `UNO_ENTREGA=privado`._',
-        ].join('\n'),
-        quoted: citar,
-      })
-    } catch (err) {
-      log.error('Error en comando .manotest', err)
-      await sock.sendMessage(jid, {
-        text: ['❌ El envío dirigido falló antes de salir.', '', `\`${err?.message || err}\``].join('\n'),
-        quoted: citar,
-      })
-    }
-    return
-  }
-
-  try {
-    await sock.sendMessage(jid, { text: texto, viewOnce: true }, citar ? { quoted: citar } : undefined)
+  if (!cuales) {
     await sock.sendMessage(jid, {
       text: [
-        '✅ Mano de ver una vez enviada.',
+        '🎴 Variante desconocida.',
         '',
-        `Modo: \`${modo}\``,
-        `Tardó ${Date.now() - inicio} ms`,
-        '',
-        '_Cualquiera del grupo puede abrirla. Solo sirve en grupos de confianza._',
+        `Opciones: ${MODOS.map((m) => `\`${m}\``).join(' · ')}`,
+        'Sin argumento manda las tres numeradas.',
       ].join('\n'),
       quoted: citar,
     })
-  } catch (err) {
-    log.error('Error en comando .manotest', err)
-    await sock.sendMessage(jid, {
-      text: ['❌ No se pudo enviar la mano.', '', `\`${err?.message || err}\``].join('\n'),
-      quoted: citar,
-    })
+    return
   }
+
+  const lineas = [`🎴 Modo del bot: \`${modoEntrega()}\``, '']
+
+  for (let i = 0; i < MODOS.length; i++) {
+    const modo = MODOS[i]
+    if (!cuales.includes(modo)) continue
+
+    const n = MODOS.indexOf(modo) + 1
+    const texto = manoDePrueba(n, sender)
+    const inicio = Date.now()
+
+    try {
+      if (modo === 'privado') {
+        const destino = await jidPrivado(sock, jid, sender)
+        await sock.sendMessage(destino, { text: texto })
+        lineas.push(`✅ *${n}. privado* → \`${destino}\``)
+      } else if (modo === 'grupo') {
+        const destino = await destinoDeEntrega(sock, jid, sender)
+        await enviarSoloA(sock, jid, destino.jid, { text: texto }, {
+          direccionamiento: destino.direccionamiento,
+        })
+        lineas.push(`⚠️ *${n}. grupo* → \`${destino.jid}\` (${destino.direccionamiento})`)
+      } else {
+        await sock.sendMessage(
+          jid,
+          { text: texto, viewOnce: true },
+          citar ? { quoted: citar } : undefined
+        )
+        lineas.push(`✅ *${n}. ver-una-vez* → al grupo`)
+      }
+    } catch (err) {
+      log.error(`Error en .manotest (${modo})`, err)
+      lineas.push(`❌ *${n}. ${modo}* → \`${err?.message || err}\``)
+    }
+
+    lineas.push(`   _${Date.now() - inicio} ms_`)
+  }
+
+  lineas.push('')
+  lineas.push('_Compará con la de Nekos.club: la que se vea igual dice qué camino usa._')
+
+  await sock.sendMessage(jid, { text: lineas.join('\n') }, citar ? { quoted: citar } : undefined)
 }
