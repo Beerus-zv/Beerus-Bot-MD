@@ -1736,6 +1736,61 @@ seccion('Manos en el grupo')
     mal('la tarjeta no es un PNG valido', `${info.format} ${info.width}x${info.height}`)
   }
 
+  // Fuentes: sin fontconfig el SVG se rasteriza igual pero sin una sola letra
+  const fuentes = await import('./lib/fuentes.js')
+  if (typeof fuentes.asegurarFuentes === 'function' && typeof fuentes.directoriosDeFuentes === 'function') {
+    ok('lib/fuentes.js prepara fontconfig antes de dibujar')
+  } else {
+    mal('falta lib/fuentes.js: la tarjeta saldria en blanco en un contenedor sin fuentes')
+  }
+
+  const envPrevio = process.env.FONTCONFIG_FILE
+  try {
+    delete process.env.FONTCONFIG_FILE
+    fuentes.reiniciarFuentes()
+    const estado = fuentes.asegurarFuentes()
+    const forma = typeof estado?.ok === 'boolean' && typeof estado?.motivo === 'string' && Array.isArray(estado?.directorios)
+    if (forma) ok('asegurarFuentes devuelve un estado con motivo y directorios')
+    else mal('asegurarFuentes no devuelve un estado util', JSON.stringify(estado))
+
+    if (estado.ok && process.env.FONTCONFIG_FILE) {
+      ok('con fuentes en la maquina deja FONTCONFIG_FILE apuntando a la configuracion')
+    } else if (!estado.ok && !process.env.FONTCONFIG_FILE) {
+      ok('sin fuentes no inventa una configuracion y explica el motivo')
+    } else {
+      mal('el estado de fuentes no coincide con el entorno', JSON.stringify(estado))
+    }
+
+    const otraVez = fuentes.asegurarFuentes()
+    if (otraVez === estado) ok('la preparacion de fuentes se hace una sola vez')
+    else mal('asegurarFuentes vuelve a trabajar en cada llamada')
+  } finally {
+    if (envPrevio === undefined) delete process.env.FONTCONFIG_FILE
+    else process.env.FONTCONFIG_FILE = envPrevio
+    fuentes.reiniciarFuentes()
+  }
+
+  // La tarjeta con texto tiene que medir tinta; una vacia no
+  if (typeof modulo.tarjetaTieneTexto === 'function') {
+    const conTexto = await modulo.tarjetaTieneTexto(png)
+    const vacia = await modulo.renderizarTarjeta({ titulo: '', lineas: [], pie: '' })
+    const sinTexto = await modulo.tarjetaTieneTexto(vacia)
+    if (conTexto && !sinTexto) {
+      ok('la tarjeta con texto se distingue de una tarjeta en blanco')
+    } else {
+      mal('no se distingue una tarjeta en blanco', `conTexto=${conTexto} sinTexto=${sinTexto}`)
+    }
+  } else {
+    mal('falta tarjetaTieneTexto: una tarjeta en blanco pasaria por buena')
+  }
+
+  // Y si la tarjeta sale en blanco, la mano tiene que ir como texto
+  if (fuente.includes('textoMano') && fuente.includes('tarjetaTieneTexto')) {
+    ok('si no hay fuentes la mano cae a texto en vez de una imagen vacia')
+  } else {
+    mal('no hay salida por texto cuando la tarjeta sale vacia')
+  }
+
   // Ninguno de los dos juegos puede volver a escribir por privado
   const privados = ['enviarPrivado', 'jidPrivado', 'enviarProgresoPrivado', 'enviarManoDM']
   const fugas = privados.filter((n) => unoFuente.includes(n) || pokerFuente.includes(n))
