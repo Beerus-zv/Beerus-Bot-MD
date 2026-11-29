@@ -1576,22 +1576,22 @@ seccion('Manos en el grupo')
   const previo = process.env.UNO_ENTREGA
   try {
     delete process.env.UNO_ENTREGA
-    if (modulo.modoEntrega() === 'ver-una-vez') {
-      ok('por defecto la mano queda en el grupo envuelta en ver-una-vez')
+    if (modulo.modoEntrega() === 'privado') {
+      ok('por defecto la mano va al chat directo del jugador')
     } else {
-      mal('el modo por defecto no deja la mano en el grupo')
+      mal('el modo por defecto no esconde la mano del grupo')
     }
 
-    process.env.UNO_ENTREGA = 'privado'
-    if (modulo.modoEntrega() === 'privado') ok('UNO_ENTREGA=privado manda la mano al chat del jugador')
-    else mal('UNO_ENTREGA no activa el envio por privado')
+    process.env.UNO_ENTREGA = 'ver-una-vez'
+    if (modulo.modoEntrega() === 'ver-una-vez') ok('UNO_ENTREGA=ver-una-vez deja la mano en el grupo')
+    else mal('UNO_ENTREGA no activa el envio al grupo')
 
     process.env.UNO_ENTREGA = 'grupo-privado'
     if (modulo.modoEntrega() === 'grupo-privado') ok('UNO_ENTREGA=grupo-privado activa el sobre dirigido')
     else mal('UNO_ENTREGA no activa el envio dirigido')
 
     process.env.UNO_ENTREGA = 'lo-que-sea'
-    if (modulo.modoEntrega() === 'ver-una-vez') ok('un valor desconocido no rompe: cae a ver-una-vez')
+    if (modulo.modoEntrega() === 'privado') ok('un valor desconocido no rompe: cae al privado')
     else mal('un valor desconocido de UNO_ENTREGA deja el juego sin modo')
   } finally {
     if (previo === undefined) delete process.env.UNO_ENTREGA

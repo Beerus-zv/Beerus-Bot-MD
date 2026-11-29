@@ -15,7 +15,7 @@ import { log } from '../lib/logger.js'
  */
 const VARIANTES = [
   { clave: 'privado', etiqueta: 'privado', tipo: 'privado' },
-  { clave: 'ver-una-vez', etiqueta: 'ver-una-vez', tipo: 'grupo-visible' },
+  { clave: 'ver-una-vez', etiqueta: 'ver-una-vez · legible por todos', tipo: 'grupo-visible' },
   { clave: 'grupo', etiqueta: 'grupo · phash uno', tipo: 'dirigido', phash: 'uno' },
   { clave: 'grupo-sin-phash', etiqueta: 'grupo · sin phash', tipo: 'dirigido', phash: 'ninguno' },
   { clave: 'grupo-phash-grupo', etiqueta: 'grupo · phash del grupo', tipo: 'dirigido', phash: 'grupo' },
