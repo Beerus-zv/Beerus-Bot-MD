@@ -1504,6 +1504,22 @@ seccion('Manos en el grupo')
   if (destinoPn === '5511888888888@s.whatsapp.net') ok('en un grupo normal el sobre va al telefono del jugador')
   else mal('el grupo normal no resuelve el destino', String(destinoPn))
 
+  // La mano va al telefono, no a los dispositivos vinculados: relayMessage
+  // acepta un solo participant, y abanicar a cada dispositivo es el patrón que
+  // delata. Si alguien cambia el número, esta comprobación lo frena.
+  if (modulo.DISPOSITIVO_ENTREGA === 0) {
+    ok('la entrega apunta al telefono (dispositivo 0), no a los vinculados')
+  } else {
+    mal('la entrega dejó de apuntar al telefono', String(modulo.DISPOSITIVO_ENTREGA))
+  }
+
+  const sinDispositivo = (jid) => !/:\d+@/.test(String(jid))
+  if (sinDispositivo(destinoLid) && sinDispositivo(destinoPn)) {
+    ok('el destino sale sin sufijo de dispositivo vinculado')
+  } else {
+    mal('el destino lleva un dispositivo que no es el telefono', `${destinoLid} / ${destinoPn}`)
+  }
+
   // Si el envío dirigido falla, la mano tiene que salir igual como ver una vez
   const salidos = []
   const sockRoto = {
