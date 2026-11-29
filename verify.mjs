@@ -1463,23 +1463,111 @@ seccion('Manos en el grupo')
     mal('el envío dirigido no usa la rama participant de relayMessage')
   }
 
-  // El modo se elige por entorno y lo desconocido cae al dirigido
+  // El cifrado 1 a 1 necesita la sesión antes de relayar, o revienta
+  const antesDeRelay =
+    fuente.indexOf('await asegurarSesion(sock, destino)') > 0 &&
+    fuente.indexOf('await asegurarSesion(sock, destino)') < fuente.indexOf('sock.relayMessage(grupo')
+  if (antesDeRelay) ok('la sesion se abre antes de relayar la mano')
+  else mal('se relayaría la mano sin sesion: el cifrado fallaría')
+
+  // El modo se elige por entorno y lo desconocido cae al grupo cifrado
   const previo = process.env.UNO_ENTREGA
   try {
     delete process.env.UNO_ENTREGA
-    if (modulo.modoEntrega() === 'grupo-privado') ok('por defecto la mano se cifra solo para su dueno')
-    else mal('el modo por defecto no es la entrega dirigida')
+    if (modulo.modoEntrega() === 'grupo-privado') {
+      ok('por defecto la mano se cifra solo para su dueno, dentro del grupo')
+    } else {
+      mal('el modo por defecto no entrega dentro del grupo')
+    }
+
+    process.env.UNO_ENTREGA = 'privado'
+    if (modulo.modoEntrega() === 'privado') ok('UNO_ENTREGA=privado manda la mano al chat del jugador')
+    else mal('UNO_ENTREGA no activa el envío por privado')
 
     process.env.UNO_ENTREGA = 'ver-una-vez'
     if (modulo.modoEntrega() === 'ver-una-vez') ok('UNO_ENTREGA=ver-una-vez vuelve al camino viejo')
     else mal('UNO_ENTREGA no cambia el modo')
 
     process.env.UNO_ENTREGA = 'lo-que-sea'
-    if (modulo.modoEntrega() === 'grupo-privado') ok('un valor desconocido no rompe: cae al dirigido')
+    if (modulo.modoEntrega() === 'grupo-privado') ok('un valor desconocido no rompe: cae al grupo cifrado')
     else mal('un valor desconocido de UNO_ENTREGA deja el juego sin modo')
   } finally {
     if (previo === undefined) delete process.env.UNO_ENTREGA
     else process.env.UNO_ENTREGA = previo
+  }
+
+  // La sesión Signal: sin ella el cifrado 1 a 1 no puede armar el sobre y el
+  // envío dirigido muere antes de salir. `asegurarSesion` tiene que pedir las
+  // prellaves con un iq de encrypt antes de relayar.
+  if (typeof modulo.asegurarSesion === 'function') {
+    ok('mano-grupo abre la sesion antes de cifrar para uno solo')
+  } else {
+    mal('falta asegurarSesion: el envio dirigido se queda sin sesion')
+  }
+
+  {
+    const consultas = []
+    const sockSesion = {
+      user: { id: '5511999999999:1@s.whatsapp.net' },
+      signalRepository: { inyectar: true },
+      query: async (nodo) => {
+        consultas.push(nodo)
+        return { tag: 'iq', attrs: {}, content: [] }
+      },
+    }
+    const previoSesion = process.env.UNO_ENTREGA
+    try {
+      await modulo.asegurarSesion(sockSesion, '5511888888888@s.whatsapp.net')
+      const nodo = consultas[0]
+      const usuario = nodo?.content?.[0]?.content?.[0]
+      const bien =
+        nodo?.attrs?.xmlns === 'encrypt' &&
+        nodo?.attrs?.type === 'get' &&
+        usuario?.attrs?.jid === '5511888888888@s.whatsapp.net' &&
+        usuario?.attrs?.reason === 'identity'
+      if (bien) ok('la sesion se pide con un iq de encrypt y reason identity')
+      else mal('el iq de sesion no tiene la forma que espera el servidor')
+      if (consultas.length === 1) ok('abre la sesion en una sola consulta')
+      else mal('abre la sesion en varias consultas', String(consultas.length))
+    } finally {
+      if (previoSesion === undefined) delete process.env.UNO_ENTREGA
+      else process.env.UNO_ENTREGA = previoSesion
+    }
+  }
+
+  // En modo privado: la tarjeta tiene que ir al chat del jugador, no al grupo
+  {
+    const entregas = []
+    const sockPrivado = {
+      user: { id: '5511999999999:1@s.whatsapp.net' },
+      groupMetadata: async () => ({ addressingMode: 'pn', participants: [] }),
+      sendMessage: async (jid, contenido) => {
+        entregas.push({ jid, contenido })
+      },
+    }
+    const previoPrivado = process.env.UNO_ENTREGA
+    process.env.UNO_ENTREGA = 'privado'
+    try {
+      const salio = await modulo.enviarManoEnGrupo({
+        sock: sockPrivado,
+        grupo: '120363000000000000@g.us',
+        jugador: '5511888888888@s.whatsapp.net',
+        titulo: 'Tu mano',
+        lineas: ['7 rojo'],
+      })
+      const alJugador = entregas.some(
+        (e) => e.jid === '5511888888888@s.whatsapp.net' && e.contenido.image
+      )
+      const alGrupo = entregas.some((e) => e.jid === '120363000000000000@g.us')
+      if (salio && alJugador && !alGrupo) {
+        ok('en modo privado la mano sale al chat del jugador y no al grupo')
+      } else {
+        mal('la mano no va al chat del jugador', `jugador=${alJugador} grupo=${alGrupo}`)
+      }
+    } finally {
+      if (previoPrivado === undefined) delete process.env.UNO_ENTREGA
+      else process.env.UNO_ENTREGA = previoPrivado
+    }
   }
 
   // Un grupo con direccionamiento LID tiene que resolverse al LID del jugador

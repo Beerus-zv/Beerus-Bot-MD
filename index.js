@@ -324,6 +324,7 @@ const commands = {
   cleartmp: C.cleartmp,
   limpiador: C.limpiador,
   dltest: C.dltest,
+  manotest: C.manotest,
   groupinfo: C.groupinfo,
   invite: C.invite,
   resetlink: C.resetlink,
