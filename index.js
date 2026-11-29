@@ -26,6 +26,7 @@ import { VERSION } from './lib/tema.js'
 import { autoReaccionar } from './lib/autoreact.js'
 import { marcarLeido } from './lib/autoread.js'
 import { capturarAudioDeSticker } from './lib/multimedia.js'
+import { capturarVerUnaVez } from './lib/veruna.js'
 import { respuestaDeBoton } from './lib/botones.js'
 import { categoriaDe } from './lib/categorias.js'
 import { revisarAntilink } from './lib/antilink.js'
@@ -1520,6 +1521,11 @@ const userSpamData = {}
         // Sticker con audio adentro: se guarda por hash para que /tovideo lo
         // encuentre despues, aunque la cita no copie el campo 26.
         capturarAudioDeSticker(sock, msg).catch(() => {})
+
+        // Ver una vez: se baja al recibirlo. Cuando llega /revelar el archivo
+        // ya esta en disco; la cita sola no alcanza porque la URL vence con la
+        // primera apertura.
+        capturarVerUnaVez(sock, msg).catch(() => {})
 
         // Autoread: deja el chat sin contadores de no leídos
         marcarLeido(sock, msg)

@@ -78,6 +78,7 @@ const ENTRADA = [
   'lib/retratos.js',
   'lib/anilist.js',
   'lib/banners-menu.js',
+  'lib/veruna.js',
   'database/db.js',
   'database/catalogo.js',
   'scripts/refrescar-cartas.mjs',
@@ -1506,6 +1507,76 @@ seccion('Stickers')
       else mal('el sticker animado pierde la animacion al firmarse')
       fs.rmSync(tmpAnim, { force: true })
     }
+  }
+}
+
+// ───────────── 15b. Ver una vez: cache al recibir ─────────────
+seccion('Ver una vez')
+
+{
+  const veruna = await import('./lib/veruna.js')
+  const fuente = leer('lib/veruna.js')
+  const revelarFuente = leer('commands/revelar.js')
+  const indiceFuente = leer('index.js')
+
+  const piezas = ['capturarVerUnaVez', 'buscarVerUnaVez', 'guardarVerUnaVez', 'clavesDeVerUnaVez', 'verUnaVezEn']
+  const faltan = piezas.filter((n) => typeof veruna[n] !== 'function')
+  if (!faltan.length) ok('lib/veruna.js expone captura, busqueda y claves')
+  else mal('lib/veruna.js no expone todo', faltan.join(', '))
+
+  // El id del mensaje es la clave que la cita siempre conserva
+  const claves = veruna.clavesDeVerUnaVez({
+    media: { fileSha256: Buffer.alloc(32, 1) },
+    id: '3EB0ABC',
+  })
+  if (claves.includes('id:3EB0ABC') && claves.some((c) => c.startsWith('sha:'))) {
+    ok('el cache indexa por id del mensaje y por hash del archivo')
+  } else {
+    mal('el cache no arma las dos claves', claves.join(', '))
+  }
+
+  // Un ver una vez se reconoce por el flag, con o sin envoltorio
+  const conEnvoltorio = veruna.verUnaVezDe({
+    viewOnceMessageV2: { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } } },
+  })
+  const suelto = veruna.verUnaVezDe({ videoMessage: { viewOnce: true, mimetype: 'video/mp4' } })
+  if (conEnvoltorio?.tipo === 'image' && suelto?.tipo === 'video') {
+    ok('ver una vez se detecta envuelto y suelto')
+  } else {
+    mal('no se detecta el ver una vez', `${conEnvoltorio?.tipo} / ${suelto?.tipo}`)
+  }
+
+  // La captura tiene que correr al recibir, no al pedir el revelado
+  if (indiceFuente.includes('capturarVerUnaVez(sock, msg)')) {
+    ok('index.js guarda el ver una vez apenas llega')
+  } else {
+    mal('index.js no captura el ver una vez al recibirlo')
+  }
+
+  // .revelar busca primero en el cache y recien despues baja de la cita
+  if (revelarFuente.includes('buscarVerUnaVez') && revelarFuente.includes('cita.stanzaId')) {
+    ok('.revelar busca el archivo por el id del mensaje citado')
+  } else {
+    mal('.revelar no consulta el cache por stanzaId')
+  }
+
+  if (revelarFuente.indexOf('buscarVerUnaVez') < revelarFuente.indexOf('await descargarMedia')) {
+    ok('.revelar consulta el cache antes de descargar')
+  } else {
+    mal('.revelar descarga antes de mirar el cache')
+  }
+
+  // El archivo se guarda una sola vez y las claves apuntan a el
+  if (fuente.includes('ref-') && fuente.includes('createHash')) {
+    ok('el cache guarda un archivo por contenido y una referencia por clave')
+  } else {
+    mal('el cache no deduplica el contenido')
+  }
+
+  if (fuente.includes('MAX_ENTRADAS') && fuente.includes('TTL_MS')) {
+    ok('el cache tiene tope de entradas y vencimiento')
+  } else {
+    mal('el cache crece sin tope')
   }
 }
 

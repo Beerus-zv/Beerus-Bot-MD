@@ -105,6 +105,7 @@ Por dentro hay tres piezas: un enrutador de mensajes, un registro de comandos y 
 - **Scraper propio** para MediaFire y Google Drive, que yt-dlp no cubre.
 - Pinterest, Pixiv, Spotify, igstory, cuevana, búsqueda de TikTok.
 - Stickers estáticos y animados, stickers de vídeo, `toimg`, `tovideo`, audio, efectos, QR, remini.
+- **`.revelar`** abre un mensaje de *ver una vez* y lo reenvía como foto o vídeo normal. El archivo se baja **cuando el mensaje llega**, no cuando se pide el revelado: la URL de un ver una vez vence con la primera apertura y la cita que viaja en la respuesta muchas veces no trae la multimedia. Se guarda en `data/ver-una-vez/` indexado por el `stanzaId` del mensaje y por el `fileSha256` del archivo, con tope de 80 entradas y 24 horas de vida. Si el archivo no está en el cache, `.revelar` igual intenta bajarlo de la cita como respaldo.
 
 ### Internet y utilidades
 
