@@ -4,15 +4,30 @@ import { jidPrivado } from '../lib/privado.js'
 import { esGrupo } from '../lib/grupo.js'
 import { log } from '../lib/logger.js'
 
-/** Las tres formas en que WhatsApp puede llevar la mano a un jugador */
-const MODOS = ['privado', 'grupo', 'ver-una-vez']
+/**
+ * Las formas en que se puede intentar dejar la mano en el grupo.
+ *
+ * Las tres primeras son las que entiende `UNO_ENTREGA`. Las tres últimas son
+ * variantes del sobre dirigido, que difieren en lo que el servidor valida antes
+ * de aceptar un `<to>` suelto dentro de `<participants>`: el `phash` y la
+ * identidad firmada del dispositivo. Si alguna de esas tres llega, es la que
+ * usa el bot que sí lo consigue.
+ */
+const VARIANTES = [
+  { clave: 'privado', etiqueta: 'privado', tipo: 'privado' },
+  { clave: 'ver-una-vez', etiqueta: 'ver-una-vez', tipo: 'grupo-visible' },
+  { clave: 'grupo', etiqueta: 'grupo · phash uno', tipo: 'dirigido', phash: 'uno' },
+  { clave: 'grupo-sin-phash', etiqueta: 'grupo · sin phash', tipo: 'dirigido', phash: 'ninguno' },
+  { clave: 'grupo-phash-grupo', etiqueta: 'grupo · phash del grupo', tipo: 'dirigido', phash: 'grupo' },
+  { clave: 'grupo-identidad', etiqueta: 'grupo · con identidad', tipo: 'dirigido', phash: 'uno', identidad: true },
+]
 
-/** Texto de la mano de prueba, con el número de la variante */
-function manoDePrueba(n, sender) {
+/** Texto de la mano de prueba, con el número y el nombre de la variante */
+function manoDePrueba(n, variante, sender) {
   const quien = `@${String(sender || '').split('@')[0].split(':')[0]}`
   return textoDeMano({
-    titulo: `Prueba ${n} de ${MODOS.length}`,
-    subtitulo: `variante ${MODOS[n - 1]}`,
+    titulo: `Prueba ${n} de ${VARIANTES.length}`,
+    subtitulo: variante.etiqueta,
     lineas: ['Si lees esto, esta variante llega', 'Nadie más en el grupo debería verla'],
     pie: 'Nada que jugar: es una prueba',
     mencion: quien,
@@ -23,15 +38,11 @@ function manoDePrueba(n, sender) {
  * Diagnóstico de la entrega de manos (solo owner).
  *
  * Uso, dentro del grupo donde se juega:
- *   `.manotest`              manda las tres variantes numeradas
- *   `.manotest privado`      solo el chat directo
- *   `.manotest grupo`        solo el sobre dirigido al grupo
- *   `.manotest ver-una-vez`  solo el envoltorio de ver una vez
+ *   `.manotest`          manda todas las variantes numeradas
+ *   `.manotest grupo`    solo una, por su clave
  *
- * Con las tres numeradas se puede comparar de un vistazo: la que se parezca a
- * la de otro bot dice qué camino usa ese bot. Si la mano llega en la 1 y no en
- * las otras dos, el camino es el privado. Si llega en la 3 con aviso de "solo
- * es visible para ti", el camino es el envoltorio de ver una vez.
+ * Cada variante dice su número y su nombre en el propio mensaje, así que la que
+ * se parezca a la de otro bot dice qué camino usa ese bot.
  *
  * Si el que escribe no se reconoce como owner, la respuesta trae sus
  * identificadores y el número configurado. En un grupo LID el remitente llega
@@ -72,19 +83,18 @@ export default async ({ sock, jid, msg, sender, args = [] }) => {
   }
 
   const pedido = String(args[0] || '').trim().toLowerCase()
-  const cuales = pedido
-    ? MODOS.includes(pedido)
-      ? [pedido]
-      : null
-    : MODOS
+  const elegidas = pedido
+    ? VARIANTES.filter((v) => v.clave === pedido || v.etiqueta === pedido)
+    : VARIANTES
 
-  if (!cuales) {
+  if (!elegidas.length) {
     await sock.sendMessage(jid, {
       text: [
         '🎴 Variante desconocida.',
         '',
-        `Opciones: ${MODOS.map((m) => `\`${m}\``).join(' · ')}`,
-        'Sin argumento manda las tres numeradas.',
+        VARIANTES.map((v, i) => `${i + 1}. \`${v.clave}\``).join('\n'),
+        '',
+        'Sin argumento manda todas.',
       ].join('\n'),
       quoted: citar,
     })
@@ -93,43 +103,43 @@ export default async ({ sock, jid, msg, sender, args = [] }) => {
 
   const lineas = [`🎴 Modo del bot: \`${modoEntrega()}\``, '']
 
-  for (let i = 0; i < MODOS.length; i++) {
-    const modo = MODOS[i]
-    if (!cuales.includes(modo)) continue
-
-    const n = MODOS.indexOf(modo) + 1
-    const texto = manoDePrueba(n, sender)
+  for (const variante of elegidas) {
+    const n = VARIANTES.indexOf(variante) + 1
+    const texto = manoDePrueba(n, variante, sender)
     const inicio = Date.now()
 
     try {
-      if (modo === 'privado') {
+      if (variante.tipo === 'privado') {
         const destino = await jidPrivado(sock, jid, sender)
         await sock.sendMessage(destino, { text: texto })
-        lineas.push(`✅ *${n}. privado* → \`${destino}\``)
-      } else if (modo === 'grupo') {
-        const destino = await destinoDeEntrega(sock, jid, sender)
-        await enviarSoloA(sock, jid, destino.jid, { text: texto }, {
-          direccionamiento: destino.direccionamiento,
-        })
-        lineas.push(`⚠️ *${n}. grupo* → \`${destino.jid}\` (${destino.direccionamiento})`)
-      } else {
+        lineas.push(`✅ *${n}. ${variante.etiqueta}* → \`${destino}\``)
+      } else if (variante.tipo === 'grupo-visible') {
         await sock.sendMessage(
           jid,
           { text: texto, viewOnce: true },
           citar ? { quoted: citar } : undefined
         )
-        lineas.push(`✅ *${n}. ver-una-vez* → al grupo`)
+        lineas.push(`✅ *${n}. ${variante.etiqueta}* → al grupo`)
+      } else {
+        const destino = await destinoDeEntrega(sock, jid, sender)
+        await enviarSoloA(sock, jid, destino.jid, { text: texto }, {
+          direccionamiento: destino.direccionamiento,
+          phash: variante.phash || 'uno',
+          identidad: Boolean(variante.identidad),
+        })
+        lineas.push(`⚠️ *${n}. ${variante.etiqueta}* → \`${destino.jid}\` (${destino.direccionamiento})`)
       }
     } catch (err) {
-      log.error(`Error en .manotest (${modo})`, err)
-      lineas.push(`❌ *${n}. ${modo}* → \`${err?.message || err}\``)
+      log.error(`Error en .manotest (${variante.clave})`, err)
+      lineas.push(`❌ *${n}. ${variante.etiqueta}* → \`${err?.message || err}\``)
     }
 
     lineas.push(`   _${Date.now() - inicio} ms_`)
   }
 
   lineas.push('')
-  lineas.push('_Compará con la de Nekos.club: la que se vea igual dice qué camino usa._')
+  lineas.push('_⚠️ = salió sin error pero el servidor puede haberlo descartado._')
+  lineas.push('_La que aparezca en el grupo dice qué camino funciona._')
 
   await sock.sendMessage(jid, { text: lineas.join('\n') }, citar ? { quoted: citar } : undefined)
 }

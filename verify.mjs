@@ -1815,20 +1815,94 @@ seccion('Manos en el grupo')
   const dibujos = dibujo.filter((n) => fuente.includes(n))
   if (!dibujos.length) ok('lib/mano-grupo.js no dibuja ni adjunta imagenes')
   else mal('la entrega de manos sigue armando una imagen', dibujos.join(', '))
-  // `.manotest` sirve para identificar que camino usa otro bot: manda las tres
+  // `.manotest` sirve para identificar que camino usa otro bot: manda todas las
   // variantes numeradas para poder compararlas de un vistazo
   {
     const manotest = leer('commands/manotest.js')
-    const modos = ['privado', 'grupo', 'ver-una-vez']
-    const losTiene = modos.every((m) => manotest.includes(`${m}`))
-    if (losTiene) ok('manotest conoce las tres variantes de entrega')
-    else mal('manotest no cubre las tres variantes')
+    const claves = [
+      'privado',
+      'ver-una-vez',
+      'grupo',
+      'grupo-sin-phash',
+      'grupo-phash-grupo',
+      'grupo-identidad',
+    ]
+    const faltan = claves.filter((c) => !manotest.includes(`'${c}'`))
+    if (!faltan.length) ok('manotest cubre las seis variantes de entrega')
+    else mal('manotest no cubre todas las variantes', faltan.join(', '))
 
     if (manotest.includes('viewOnce: true') && manotest.includes('enviarSoloA') && manotest.includes('jidPrivado')) {
       ok('manotest manda una variante por cada camino, no solo la configurada')
     } else {
       mal('manotest no ejercita los tres caminos')
     }
+  }
+
+  // El sobre dirigido tiene que poder cambiar el phash y la identidad, que es
+  // lo que el servidor valida antes de aceptar un `<to>` suelto
+  {
+    const nodos = []
+    const sockPhash = {
+      user: { id: '5511999999999:1@s.whatsapp.net' },
+      authState: {
+        creds: {
+          account: {
+            details: 'falsa',
+            accountSignatureKey: Buffer.alloc(32),
+            accountSignature: Buffer.alloc(64),
+            deviceSignature: Buffer.alloc(64),
+          },
+        },
+      },
+      groupMetadata: async () => ({
+        addressingMode: 'pn',
+        participants: [
+          { id: '5511888888888@s.whatsapp.net' },
+          { id: '5511777777777@s.whatsapp.net' },
+        ],
+      }),
+      signalRepository: {
+        encryptMessage: async () => ({ type: 'msg', ciphertext: Buffer.from('cifrado') }),
+      },
+      sendNode: async (nodo) => {
+        nodos.push(nodo)
+      },
+    }
+
+    const encDe = (nodo) => nodo.content[0].content[0].content[0]
+
+    const mandar = (opciones) =>
+      modulo.enviarSoloA(
+        sockPhash,
+        '120363000000000000@g.us',
+        '5511888888888@s.whatsapp.net',
+        { text: 'hola' },
+        opciones
+      )
+
+    await mandar({ phash: 'uno' })
+    await mandar({ phash: 'ninguno' })
+    await mandar({ phash: 'grupo' })
+    await mandar({ phash: 'uno', identidad: true })
+
+    const conUno = encDe(nodos[0])?.attrs?.phash
+    const sinNada = encDe(nodos[1])?.attrs?.phash
+    const conGrupo = encDe(nodos[2])?.attrs?.phash
+    const conIdentidad = nodos[3].content[0].content[0].content.some(
+      (n) => n.tag === 'device-identity'
+    )
+
+    if (conUno && conGrupo && conUno !== conGrupo) {
+      ok('el phash del sobre dirigido se calcula sobre uno o sobre el grupo')
+    } else {
+      mal('el phash no cambia entre destinatario y grupo', `${conUno} / ${conGrupo}`)
+    }
+
+    if (sinNada === undefined) ok('el sobre dirigido puede salir sin phash')
+    else mal('no se puede omitir el phash', String(sinNada))
+
+    if (conIdentidad) ok('el sobre dirigido puede llevar la identidad del dispositivo')
+    else mal('no se puede adjuntar la identidad del dispositivo')
   }
 
   if (fuente.includes('{ text: texto }')) ok('la mano dirigida viaja como mensaje de texto')
