@@ -40,6 +40,7 @@ import { prefijosBot, modoPrivado, nombreBot } from './lib/ajustes-bot.js'
 import { registrarSocket, quitarSocket } from './lib/sockets.js'
 import { configurarSubBots, restaurarSubBots, fijarVersionWhatsApp } from './lib/subbot.js'
 import { iniciarLimpiador } from './lib/limpiador.js'
+import { aprenderLidOwner, resolverOwnerLid } from './lib/owner.js'
 import { reporteParches } from './scripts/parche-baileys.mjs'
 
 // Los tres parches de vinculacion de Baileys son la diferencia entre "el codigo
@@ -1397,6 +1398,15 @@ async function startBot() {
       )
       // Guardar credenciales inmediatamente para persistir la sesión (evitar volver a preguntar QR/código)
       saveCreds()
+
+      // El owner puede escribir desde un grupo con direccionamiento LID, donde
+      // el remitente llega sin número. Se resuelve su LID una vez al conectar
+      // para que `esOwnerJid` lo reconozca desde el primer mensaje.
+      aprenderLidOwner(sock)
+        .then((lid) => {
+          if (lid) log.sistema(`👑 Owner reconocido por LID: ${lid}`)
+        })
+        .catch(() => {})
       // Precarga los nombres de los grupos para que los logs los muestren
       sock
         .groupFetchAllParticipating()
@@ -1522,6 +1532,19 @@ const userSpamData = {}
           ? sock.user?.id || jid
           : msg.key.participant || msg.key.participantAlt || jid
         const esGrupo = jid?.endsWith('@g.us')
+
+        // En un grupo LID el remitente llega solo como `@lid`, sin número. Si
+        // el store no tiene ese mapeo, el owner no se reconoce y queda afuera
+        // de sus propios comandos. Se resuelve acá, antes de despachar, y queda
+        // cacheado para el resto de la sesión. Solo hace trabajo cuando el
+        // remitente es un LID desconocido.
+        if (!msg.key.fromMe && String(sender).includes('@lid')) {
+          try {
+            await resolverOwnerLid(sock, sender, msg.key.participant, msg.key.participantAlt)
+          } catch {
+            // sin resolución se sigue: los comandos comunes no dependen de esto
+          }
+        }
 
         // Nombre del grupo para los logs (una vez; no frena el mensaje más de 1.5 s)
         if (necesitaNombre(jid)) {

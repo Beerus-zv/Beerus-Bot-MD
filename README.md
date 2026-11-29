@@ -623,6 +623,10 @@ LIMPIADOR_ACTIVO=0 node index.js        # apagarlo del todo
 LIMPIADOR_INTERVALO_MIN=60 node index.js
 ```
 
+### El owner detrás de un LID
+
+En un grupo con direccionamiento LID el remitente llega como `1668…@lid`, sin el número de teléfono. El bot resuelve ese LID a número al conectar (`getLIDForPN`) y otra vez en el primer mensaje de cada LID desconocido (`getPNForLID`), y lo deja cacheado: a partir de ahí el owner se reconoce con la comparación normal. Un LID ya descartado no se vuelve a consultar hasta diez minutos después, así un grupo activo no dispara una consulta por cada integrante. Si un comando de owner te rechaza, `.manotest` responde con tu `participant`, tu alterno, el número al que resuelve tu LID y el número configurado — eso dice si el problema es el mapeo o el número.
+
 ## Problemas comunes
 
 <details>

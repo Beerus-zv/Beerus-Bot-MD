@@ -388,6 +388,86 @@ try {
   fs.rmSync(tmpVip, { recursive: true, force: true })
 }
 
+// ───────────── 8b. Owner detrás de un LID ─────────────
+seccion('Owner por LID')
+
+{
+  const owner = await import('./lib/owner.js')
+  const fuente = leer('lib/owner.js')
+
+  if (typeof owner.resolverOwnerLid === 'function' && typeof owner.registrarLidOwner === 'function') {
+    ok('lib/owner.js sabe resolver y registrar el LID del owner')
+  } else {
+    mal('falta resolverOwnerLid / registrarLidOwner')
+  }
+
+  // El refresco del store cada 30 s no puede borrar lo aprendido en caliente
+  const refresco = fuente.slice(fuente.indexOf('function refrescarLidsOwner'))
+  if (refresco.includes('lidsAprendidos')) {
+    ok('el refresco del mapeo conserva el LID aprendido')
+  } else {
+    mal('el refresco borraria el LID del owner cada 30 segundos')
+  }
+
+  const LID = '166842769391723@lid'
+  const OTRO = '999000111222333@lid'
+
+  // Un LID que resuelve al número del owner tiene que quedar registrado
+  const registrado = []
+  const sockBueno = {
+    signalRepository: {
+      lidMapping: {
+        getPNForLID: async (jid) => {
+          registrado.push(jid)
+          return jid === LID ? `${owner.OWNER_NUM}@s.whatsapp.net` : null
+        },
+      },
+    },
+  }
+
+  const antes = owner.esOwnerJid(LID)
+  const reconocido = await owner.resolverOwnerLid(sockBueno, LID)
+  const despues = owner.esOwnerJid(LID)
+  if (!antes && reconocido && despues) {
+    ok('un LID sin mapeo se resuelve y queda reconocido como owner')
+  } else {
+    mal('el LID del owner no se resuelve', `antes=${antes} reconocido=${reconocido} despues=${despues}`)
+  }
+
+  if (registrado.includes(LID)) ok('la consulta va por el LID exacto del remitente')
+  else mal('no se consulto el LID del remitente', registrado.join(', '))
+
+  // Y una vez resuelto no se vuelve a preguntar
+  const consultasAntes = registrado.length
+  await owner.resolverOwnerLid(sockBueno, LID)
+  if (registrado.length === consultasAntes) ok('el LID resuelto no se vuelve a consultar')
+  else mal('se sigue consultando un LID ya resuelto', String(registrado.length - consultasAntes))
+
+  // Un LID que resuelve a otro número no puede entrar
+  const intruso = await owner.resolverOwnerLid(sockBueno, OTRO)
+  if (!intruso && !owner.esOwnerJid(OTRO)) ok('un LID de otro numero no entra como owner')
+  else mal('un LID ajeno paso como owner')
+
+  // Sin repositorio (sesion vieja) no rompe: solo devuelve false
+  const sinRepo = await owner.resolverOwnerLid({}, '123123123123123@lid')
+  if (sinRepo === false) ok('sin repositorio de sesion no rompe: devuelve false')
+  else mal('sin repositorio la resolucion no devuelve false', String(sinRepo))
+
+  // El número sigue entrando por la vía directa
+  if (owner.esOwnerJid(`${owner.OWNER_NUM}@s.whatsapp.net`, `${owner.OWNER_NUM}:5@s.whatsapp.net`)) {
+    ok('el numero del owner sigue entrando sin depender del LID')
+  } else {
+    mal('el numero del owner dejo de reconocerse')
+  }
+
+  // La cabecera que trae el numero alterno tiene que estar en la revision
+  if (fuente.includes('key.participantAlt') && fuente.includes('key.remoteJidAlt')) {
+    ok('la revision del owner mira participante y chat alternos')
+  } else {
+    mal('faltan las cabeceras alternas en esOwnerMsg')
+  }
+}
+
 // ───────────── 9. Imagen de carta (.setcardimage) ─────────────
 seccion('Imágenes de carta')
 const tmpCarta = fs.mkdtempSync(path.join(os.tmpdir(), 'beerus-carta-'))
