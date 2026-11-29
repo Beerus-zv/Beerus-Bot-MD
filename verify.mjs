@@ -1552,26 +1552,27 @@ seccion('Manos en el grupo')
     mal('se cifraria la mano sin sesion: el envio fallaria')
   }
 
-  // El modo se elige por entorno y lo desconocido cae al grupo cifrado
+  // El modo se elige por entorno. El defecto es el privado: WhatsApp no tiene
+  // entrega privada dentro de un grupo.
   const previo = process.env.UNO_ENTREGA
   try {
     delete process.env.UNO_ENTREGA
-    if (modulo.modoEntrega() === 'grupo-privado') {
-      ok('por defecto la mano se cifra solo para su dueno, dentro del grupo')
+    if (modulo.modoEntrega() === 'privado') {
+      ok('por defecto la mano va al chat directo del jugador')
     } else {
-      mal('el modo por defecto no entrega dentro del grupo')
+      mal('el modo por defecto no es el que WhatsApp entrega siempre')
     }
 
-    process.env.UNO_ENTREGA = 'privado'
-    if (modulo.modoEntrega() === 'privado') ok('UNO_ENTREGA=privado manda la mano al chat del jugador')
-    else mal('UNO_ENTREGA no activa el envío por privado')
+    process.env.UNO_ENTREGA = 'grupo-privado'
+    if (modulo.modoEntrega() === 'grupo-privado') ok('UNO_ENTREGA=grupo-privado activa el sobre dirigido')
+    else mal('UNO_ENTREGA no activa el envío dirigido')
 
     process.env.UNO_ENTREGA = 'ver-una-vez'
     if (modulo.modoEntrega() === 'ver-una-vez') ok('UNO_ENTREGA=ver-una-vez vuelve al camino viejo')
     else mal('UNO_ENTREGA no cambia el modo')
 
     process.env.UNO_ENTREGA = 'lo-que-sea'
-    if (modulo.modoEntrega() === 'grupo-privado') ok('un valor desconocido no rompe: cae al grupo cifrado')
+    if (modulo.modoEntrega() === 'privado') ok('un valor desconocido no rompe: cae al privado')
     else mal('un valor desconocido de UNO_ENTREGA deja el juego sin modo')
   } finally {
     if (previo === undefined) delete process.env.UNO_ENTREGA
@@ -1690,32 +1691,78 @@ seccion('Manos en el grupo')
     mal('el destino lleva un dispositivo que no es el telefono', `${destinoLid} / ${destinoPn}`)
   }
 
-  // Si el envío dirigido falla, la mano tiene que salir igual como ver una vez
-  const salidos = []
-  const sockRoto = {
-    user: { id: '5511999999999:1@s.whatsapp.net' },
-    groupMetadata: async () => ({ addressingMode: 'pn', participants: [] }),
-    signalRepository: {
-      encryptMessage: async () => ({ type: 'msg', ciphertext: Buffer.from('cifrado') }),
-    },
-    sendNode: async () => {
-      throw new Error('sin sesion')
-    },
-    sendMessage: async (_jid, contenido) => {
-      salidos.push(contenido)
-    },
+  // Si el sobre dirigido falla, la mano tiene que salir igual por privado
+  {
+    const entregas = []
+    const sockRoto = {
+      user: { id: '5511999999999:1@s.whatsapp.net' },
+      groupMetadata: async () => ({ addressingMode: 'pn', participants: [] }),
+      signalRepository: {
+        encryptMessage: async () => ({ type: 'msg', ciphertext: Buffer.from('cifrado') }),
+      },
+      sendNode: async () => {
+        throw new Error('sin sesion')
+      },
+      sendMessage: async (jid, contenido) => {
+        entregas.push({ jid, contenido })
+      },
+    }
+    const previoRoto = process.env.UNO_ENTREGA
+    process.env.UNO_ENTREGA = 'grupo-privado'
+    try {
+      const entrego = await modulo.enviarManoEnGrupo({
+        sock: sockRoto,
+        grupo: '120363000000000000@g.us',
+        jugador: '5511888888888@s.whatsapp.net',
+        titulo: 'Tu mano',
+        lineas: ['7 rojo'],
+      })
+      const alJugador = entregas.some(
+        (e) => e.jid === '5511888888888@s.whatsapp.net' && typeof e.contenido.text === 'string'
+      )
+      const alGrupo = entregas.some((e) => e.jid === '120363000000000000@g.us')
+      if (entrego && alJugador && !alGrupo) {
+        ok('si el sobre dirigido falla, la mano cae al privado sin perderse')
+      } else {
+        mal('la mano se pierde cuando falla el sobre dirigido', `jugador=${alJugador} grupo=${alGrupo}`)
+      }
+    } finally {
+      if (previoRoto === undefined) delete process.env.UNO_ENTREGA
+      else process.env.UNO_ENTREGA = previoRoto
+    }
   }
-  const entrego = await modulo.enviarManoEnGrupo({
-    sock: sockRoto,
-    grupo: '120363000000000000@g.us',
-    jugador: '5511888888888@s.whatsapp.net',
-    titulo: 'Tu mano',
-    lineas: ['7 rojo'],
-  })
-  if (entrego && salidos.length === 1 && salidos[0].viewOnce === true) {
-    ok('si el dirigido falla, la mano cae a ver una vez sin perderse')
-  } else {
-    mal('la mano se pierde cuando falla el envío dirigido', `salidos=${salidos.length}`)
+
+  // Y si el privado tambien falla, el grupo recibe el aviso con la mencion
+  {
+    const entregas = []
+    const sockMudo = {
+      user: { id: '5511999999999:1@s.whatsapp.net' },
+      groupMetadata: async () => ({ addressingMode: 'pn', participants: [] }),
+      sendMessage: async (jid, contenido) => {
+        if (jid === '5511888888888@s.whatsapp.net') throw new Error('no abrio el chat')
+        entregas.push({ jid, contenido })
+      },
+    }
+    const previoMudo = process.env.UNO_ENTREGA
+    delete process.env.UNO_ENTREGA
+    try {
+      const entrego = await modulo.enviarManoEnGrupo({
+        sock: sockMudo,
+        grupo: '120363000000000000@g.us',
+        jugador: '5511888888888@s.whatsapp.net',
+        titulo: 'Tu mano',
+        lineas: ['7 rojo'],
+      })
+      const aviso = entregas.find((e) => e.jid === '120363000000000000@g.us')
+      if (!entrego && aviso && String(aviso.contenido.text).includes('@5511888888888')) {
+        ok('si el privado falla, el grupo recibe el aviso con la mencion')
+      } else {
+        mal('nadie se entera de que la mano no llego', JSON.stringify(entregas.length))
+      }
+    } finally {
+      if (previoMudo === undefined) delete process.env.UNO_ENTREGA
+      else process.env.UNO_ENTREGA = previoMudo
+    }
   }
 
   // La mano va como texto: ni imagen ni tarjeta dibujada
@@ -1809,7 +1856,7 @@ seccion('Manos en el grupo')
   // Ninguno de los dos juegos puede volver a escribir por privado
   const privados = ['enviarPrivado', 'jidPrivado', 'enviarProgresoPrivado', 'enviarManoDM']
   const fugas = privados.filter((n) => unoFuente.includes(n) || pokerFuente.includes(n))
-  if (!fugas.length) ok('ni UNO ni el póker escriben por privado')
+  if (!fugas.length) ok('los juegos delegan la entrega en lib/mano-grupo.js')
   else mal('todavía hay entrega por privado', fugas.join(', '))
 
   if (unoFuente.includes('enviarManoEnGrupo') && pokerFuente.includes('enviarManoEnGrupo')) {
