@@ -1587,6 +1587,128 @@ seccion('Manos en el grupo')
   else mal('quedan mensajes que mandan al privado', dichos.join(' / '))
 }
 
+// ───────────── 16b. Cabecera de arranque ─────────────
+seccion('Cabecera de arranque')
+
+{
+  // La cabecera se pinta con color aunque la salida esté canalizada: sin esto
+  // el módulo se carga sin paleta y las comprobaciones de color no ven nada.
+  const colorPrevio = process.env.FORCE_COLOR
+  const sinColorPrevio = process.env.NO_COLOR
+  process.env.FORCE_COLOR = '1'
+  delete process.env.NO_COLOR
+
+  const banner = await import('./lib/banner.js')
+
+  const piezas = ['bloqueArranque', 'letrasGrandes', 'datosRam', 'matriz']
+  const faltan = piezas.filter((n) => typeof banner[n] !== 'function')
+  if (!faltan.length) ok('lib/banner.js expone el logo, la matriz y la memoria')
+  else mal('falta una pieza de lib/banner.js', faltan.join(', '))
+
+  // La sombra va solo a la derecha: desplazarla abajo cerraría los contadores.
+  // El hueco de la B ocupa las columnas 2 y 3; la 1 la tapa la propia sombra
+  // del trazo izquierdo, que es lo que da el borde.
+  const celdas = banner.matriz('B')
+  if (celdas[1][2] === 0 && celdas[1][3] === 0) {
+    ok('la sombra no tapa el hueco de la B')
+  } else {
+    mal('la sombra cierra los contadores y la letra deja de leerse')
+  }
+
+  if (celdas.length === 6) ok('el bloque mide 6 filas: 5 de cuerpo y 1 de sombra')
+  else mal('el alto del bloque no es 6', String(celdas.length))
+
+  if (celdas.some((f) => f.includes(2)) && celdas.some((f) => f.includes(1))) {
+    ok('el bloque trae cuerpo y sombra')
+  } else {
+    mal('al bloque le falta cuerpo o sombra')
+  }
+
+  const lineas = banner.bloqueArranque({
+    nombre: 'Beerus Bot MD',
+    version: '2.12.1',
+    prefijos: '/ .',
+  })
+  const plano = lineas.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''))
+
+  // Tiene que entrar en una terminal de 80 sin partirse
+  const ancho = Math.max(...plano.map((l) => [...l].length))
+  if (ancho <= 80) ok(`la cabecera entra en 80 columnas (${ancho})`)
+  else mal('la cabecera se sale de la terminal', `${ancho} columnas`)
+
+  // Forma reconocible: el nombre en bloques, la versión y la memoria
+  if (plano.some((l) => l.includes('█')) && plano.some((l) => l.includes('▓'))) {
+    ok('el logo sale en bloques con sombra')
+  } else {
+    mal('el logo no se dibuja en bloques')
+  }
+
+  for (const clave of ['RAM servidor', 'Heap', 'Límite de heap']) {
+    if (plano.some((l) => l.includes(clave))) ok(`la cabecera muestra "${clave}"`)
+    else mal(`falta la línea "${clave}"`)
+  }
+
+  // Paleta de Beerus: violeta-amatista-magenta y oro. Nada fuera de eso.
+  const tono = ([r, g, b]) => {
+    const max = Math.max(r, g, b) / 255
+    const min = Math.min(r, g, b) / 255
+    const l = (max + min) / 2
+    if (max === min) return 0
+    const d = max - min
+    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+    let h
+    if (max === r / 255) h = ((g - b) / 255) / d + (g < b ? 6 : 0)
+    else if (max === g / 255) h = ((b - r) / 255) / d + 2
+    else h = ((r - g) / 255) / d + 4
+    return h * 60
+  }
+
+  const colores = [...lineas.join('').matchAll(/\x1b\[38;2;(\d+);(\d+);(\d+)m/g)].map((m) => [
+    Number(m[1]),
+    Number(m[2]),
+    Number(m[3]),
+  ])
+
+  const fuera = colores.filter((c) => {
+    const h = tono(c)
+    return !((h >= 248 && h <= 336) || (h >= 30 && h <= 62))
+  })
+
+  if (colores.length >= 8 && !fuera.length) {
+    ok(`la cabecera usa solo la paleta de Beerus (${colores.length} colores)`)
+  } else if (fuera.length) {
+    mal('hay colores fuera de la paleta de Beerus', fuera.slice(0, 3).map((c) => c.join(',')).join(' | '))
+  } else {
+    mal('la cabecera no pinta el logo', `${colores.length} colores`)
+  }
+
+  // Violeta y magenta en el nombre, oro en la versión
+  const enRango = (desde, hasta) =>
+    colores.some((c) => {
+      const h = tono(c)
+      return h >= desde && h <= hasta
+    })
+  if (enRango(248, 336)) ok('el nombre va en violeta y magenta')
+  else mal('el nombre no usa el violeta de Beerus')
+  if (enRango(30, 62)) ok('la versión va en oro, como los ojos')
+  else mal('falta el oro en la cabecera')
+
+  // Sin secuencias vacías: cada color tiene que envolver algo
+  if (!/\x1b\[0m\x1b\[0m/.test(lineas.join(''))) ok('no quedan secuencias de color vacías')
+  else mal('la cabecera deja escapes de color sin contenido')
+
+  // La memoria sale en las tres formas que se leen de un vistazo
+  const ram = banner.datosRam()
+  const validas = ['rss', 'heap', 'limite'].every((k) => typeof ram[k] === 'string' && ram[k].length > 2)
+  if (validas) ok('la memoria del proceso sale formateada')
+  else mal('datosRam devuelve campos vacíos')
+
+  if (colorPrevio === undefined) delete process.env.FORCE_COLOR
+  else process.env.FORCE_COLOR = colorPrevio
+  if (sinColorPrevio === undefined) delete process.env.NO_COLOR
+  else process.env.NO_COLOR = sinColorPrevio
+}
+
 // ───────────── 17. Boorus NSFW: el archivo que llega ─────────────
 // ───────────── 17. Botones: el id es el comando ─────────────
 seccion('Botones')
