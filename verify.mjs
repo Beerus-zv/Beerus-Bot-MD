@@ -1524,6 +1524,25 @@ seccion('Manos en el grupo')
   if (fuente.includes('viewOnce: true')) ok('queda el camino de ver una vez como respaldo')
   else mal('la mano no se puede mandar con viewOnce')
 
+  // Ver una vez sobre texto: Baileys lo envuelve en `viewOnceMessage`, que es
+  // lo unico parecido a privacidad que tiene WhatsApp dentro de un grupo
+  {
+    const { generateWAMessageContent } = await import(
+      '@whiskeysockets/baileys'
+    )
+    const cuerpo = await generateWAMessageContent(
+      { text: 'mano de prueba', viewOnce: true },
+      { upload: async () => ({}) }
+    )
+    const tipo = Object.keys(cuerpo).find((k) => k.endsWith('Message'))
+    const texto = cuerpo?.viewOnceMessage?.message?.extendedTextMessage?.text
+    if (tipo === 'viewOnceMessage' && texto === 'mano de prueba') {
+      ok('el modo ver-una-vez manda texto envuelto en viewOnceMessage')
+    } else {
+      mal('el modo ver-una-vez no envuelve el texto', String(tipo))
+    }
+  }
+
   if (fuente.includes('AVISO_PRIVADO') && fuente.includes('este mensaje solo es visible para ti')) {
     ok('el pie avisa que el mensaje solo lo ve su dueno')
   } else {
