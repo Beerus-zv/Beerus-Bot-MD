@@ -1571,27 +1571,27 @@ seccion('Manos en el grupo')
     mal('se cifraria la mano sin sesion: el envio fallaria')
   }
 
-  // El modo se elige por entorno. El defecto es el privado: WhatsApp no tiene
-  // entrega privada dentro de un grupo.
+  // El modo se elige por entorno. El defecto es ver-una-vez: la mano queda en el
+  // chat del grupo con su aviso, y los demas no ven el contenido.
   const previo = process.env.UNO_ENTREGA
   try {
     delete process.env.UNO_ENTREGA
-    if (modulo.modoEntrega() === 'privado') {
-      ok('por defecto la mano va al chat directo del jugador')
+    if (modulo.modoEntrega() === 'ver-una-vez') {
+      ok('por defecto la mano queda en el grupo envuelta en ver-una-vez')
     } else {
-      mal('el modo por defecto no es el que WhatsApp entrega siempre')
+      mal('el modo por defecto no deja la mano en el grupo')
     }
+
+    process.env.UNO_ENTREGA = 'privado'
+    if (modulo.modoEntrega() === 'privado') ok('UNO_ENTREGA=privado manda la mano al chat del jugador')
+    else mal('UNO_ENTREGA no activa el envio por privado')
 
     process.env.UNO_ENTREGA = 'grupo-privado'
     if (modulo.modoEntrega() === 'grupo-privado') ok('UNO_ENTREGA=grupo-privado activa el sobre dirigido')
-    else mal('UNO_ENTREGA no activa el envío dirigido')
-
-    process.env.UNO_ENTREGA = 'ver-una-vez'
-    if (modulo.modoEntrega() === 'ver-una-vez') ok('UNO_ENTREGA=ver-una-vez vuelve al camino viejo')
-    else mal('UNO_ENTREGA no cambia el modo')
+    else mal('UNO_ENTREGA no activa el envio dirigido')
 
     process.env.UNO_ENTREGA = 'lo-que-sea'
-    if (modulo.modoEntrega() === 'privado') ok('un valor desconocido no rompe: cae al privado')
+    if (modulo.modoEntrega() === 'ver-una-vez') ok('un valor desconocido no rompe: cae a ver-una-vez')
     else mal('un valor desconocido de UNO_ENTREGA deja el juego sin modo')
   } finally {
     if (previo === undefined) delete process.env.UNO_ENTREGA
@@ -1763,7 +1763,7 @@ seccion('Manos en el grupo')
       },
     }
     const previoMudo = process.env.UNO_ENTREGA
-    delete process.env.UNO_ENTREGA
+    process.env.UNO_ENTREGA = 'privado'
     try {
       const entrego = await modulo.enviarManoEnGrupo({
         sock: sockMudo,
