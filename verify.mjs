@@ -1537,18 +1537,20 @@ seccion('Manos en el grupo')
     mal('falta enviarSoloA / jidDeEntrega')
   }
 
-  if (fuente.includes('participant: { jid: destino, count: 1 }')) {
-    ok('el envío dirigido pasa participant a relayMessage')
+  if (fuente.includes("tag: 'participants'") && fuente.includes("tag: 'to'")) {
+    ok('el envío dirigido arma <participants><to> como WhatsApp Web')
   } else {
-    mal('el envío dirigido no usa la rama participant de relayMessage')
+    mal('el envío dirigido no arma el nodo <participants>')
   }
 
-  // El cifrado 1 a 1 necesita la sesión antes de relayar, o revienta
-  const antesDeRelay =
-    fuente.indexOf('await asegurarSesion(sock, destino)') > 0 &&
-    fuente.indexOf('await asegurarSesion(sock, destino)') < fuente.indexOf('sock.relayMessage(grupo')
-  if (antesDeRelay) ok('la sesion se abre antes de relayar la mano')
-  else mal('se relayaría la mano sin sesion: el cifrado fallaría')
+  // El cifrado 1 a 1 necesita la sesión antes de cifrar, o revienta
+  const sesion = fuente.indexOf('await asegurarSesion(sock, destino)')
+  const cifrado = fuente.indexOf('signalRepository.encryptMessage')
+  if (sesion > 0 && cifrado > sesion) {
+    ok('la sesion se abre antes de cifrar la mano')
+  } else {
+    mal('se cifraria la mano sin sesion: el envio fallaria')
+  }
 
   // El modo se elige por entorno y lo desconocido cae al grupo cifrado
   const previo = process.env.UNO_ENTREGA
@@ -1692,16 +1694,11 @@ seccion('Manos en el grupo')
   const salidos = []
   const sockRoto = {
     user: { id: '5511999999999:1@s.whatsapp.net' },
-    waUploadToServer: async () => ({
-      mediaUrl: 'https://mmg.whatsapp.net/falso',
-      directPath: '/falso',
-      mediaKey: Buffer.alloc(32),
-      fileEncSha256: Buffer.alloc(32),
-      fileSha256: Buffer.alloc(32),
-      fileLength: 1024,
-    }),
     groupMetadata: async () => ({ addressingMode: 'pn', participants: [] }),
-    relayMessage: async () => {
+    signalRepository: {
+      encryptMessage: async () => ({ type: 'msg', ciphertext: Buffer.from('cifrado') }),
+    },
+    sendNode: async () => {
       throw new Error('sin sesion')
     },
     sendMessage: async (_jid, contenido) => {
@@ -1756,33 +1753,57 @@ seccion('Manos en el grupo')
   if (fuente.includes('{ text: texto }')) ok('la mano dirigida viaja como mensaje de texto')
   else mal('la mano dirigida no se manda como texto')
 
-  // El sobre de texto: extendedTextMessage, no un adjunto
+  // El sobre de texto: la forma que usa WhatsApp Web, no la de reintento
   {
-    const sobres = []
+    const nodos = []
     const sockTexto = {
       user: { id: '5511999999999:1@s.whatsapp.net' },
-      relayMessage: async (jid, mensaje, opciones) => {
-        sobres.push({ jid, mensaje, opciones })
+      signalRepository: {
+        encryptMessage: async () => ({ type: 'msg', ciphertext: Buffer.from('cifrado') }),
+      },
+      sendNode: async (nodo) => {
+        nodos.push(nodo)
       },
     }
     const id = await modulo.enviarSoloA(
       sockTexto,
       '120363000000000000@g.us',
-      '5511888888888@s.whatsapp.net',
+      '166842769391723@lid',
       { text: 'hola *mano*' },
-      { direccionamiento: 'pn' }
+      { direccionamiento: 'lid' }
     )
-    const sobre = sobres[0]
-    const tipo = sobre ? Object.keys(sobre.mensaje).find((k) => k.endsWith('Message')) : null
-    const okTexto =
+
+    const nodo = nodos[0]
+    const participantes = nodo?.content?.find((c) => c.tag === 'participants')
+    const to = participantes?.content?.[0]
+    const enc = to?.content?.[0]
+
+    const forma =
       Boolean(id) &&
-      tipo === 'extendedTextMessage' &&
-      sobre.mensaje.extendedTextMessage?.text === 'hola *mano*' &&
-      sobre.opciones.participant?.jid === '5511888888888@s.whatsapp.net' &&
-      sobre.opciones.additionalAttributes?.addressing_mode === 'pn' &&
-      Boolean(sobre.opciones.additionalAttributes?.phash)
-    if (okTexto) ok('el sobre de texto sale como extendedTextMessage cifrado para uno')
-    else mal('el sobre de texto no tiene la forma esperada', JSON.stringify(tipo))
+      nodo?.tag === 'message' &&
+      nodo?.attrs?.to === '120363000000000000@g.us' &&
+      nodo?.attrs?.type === 'text' &&
+      nodo?.attrs?.addressing_mode === 'lid' &&
+      to?.tag === 'to' &&
+      to?.attrs?.jid === '166842769391723@lid' &&
+      enc?.tag === 'enc' &&
+      enc?.attrs?.v === '2' &&
+      Boolean(enc?.attrs?.phash) &&
+      Buffer.isBuffer(enc?.content)
+
+    if (forma) ok('el sobre dirigido usa <participants><to><enc>, la forma de WhatsApp Web')
+    else mal('el sobre dirigido no tiene la forma de WhatsApp Web', JSON.stringify(nodo?.attrs))
+
+    // La forma de reintento es la que el servidor descarta: nada de
+    // `participant` en el <message> ni de `count` en el <enc>
+    if (!nodo?.attrs?.participant && enc?.attrs?.count === undefined) {
+      ok('el sobre no lleva la forma de reintento (participant/count)')
+    } else {
+      mal('el sobre volvió a la forma de reintento que el servidor descarta')
+    }
+
+    if (nodo?.attrs?.id === id) ok('el id del sobre coincide con el que devuelve la entrega')
+    else mal('el id del sobre no coincide', `${nodo?.attrs?.id} != ${id}`)
   }
 
   // Ninguno de los dos juegos puede volver a escribir por privado
