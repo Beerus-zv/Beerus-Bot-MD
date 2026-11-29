@@ -1961,23 +1961,43 @@ seccion('Manos en el grupo')
     else mal('el id del sobre no coincide', `${nodo?.attrs?.id} != ${id}`)
   }
 
-  // Ninguno de los dos juegos puede volver a escribir por privado
-  const privados = ['enviarPrivado', 'jidPrivado', 'enviarProgresoPrivado', 'enviarManoDM']
-  const fugas = privados.filter((n) => unoFuente.includes(n) || pokerFuente.includes(n))
+  // Los juegos no arman su propio envío privado: delegan la mano en
+  // lib/mano-grupo.js y solo piden el chat del jugador para el texto del turno
+  const propios = ['enviarPrivado', 'enviarProgresoPrivado', 'enviarManoDM']
+  const fugas = propios.filter((n) => unoFuente.includes(n) || pokerFuente.includes(n))
   if (!fugas.length) ok('los juegos delegan la entrega en lib/mano-grupo.js')
-  else mal('todavía hay entrega por privado', fugas.join(', '))
+  else mal('algún juego arma su propio envío privado', fugas.join(', '))
 
   if (unoFuente.includes('enviarManoEnGrupo') && pokerFuente.includes('enviarManoEnGrupo')) {
-    ok('los dos juegos entregan la mano en el grupo')
+    ok('los dos juegos entregan la mano con lib/mano-grupo.js')
   } else {
-    mal('algún juego no entrega la mano en el grupo')
+    mal('algún juego no entrega la mano con lib/mano-grupo.js')
   }
 
-  // La orden de jugar ya no puede rebotar al privado
-  const rebotes = ['van por privado', 'en mi chat privado']
-  const dichos = rebotes.filter((frase) => unoFuente.includes(frase) || pokerFuente.includes(frase))
-  if (!dichos.length) ok('las jugadas se aceptan en el grupo, sin rebote al privado')
-  else mal('quedan mensajes que mandan al privado', dichos.join(' / '))
+  // La partida corre en el privado: en el grupo se arma la mesa y se canta el ganador
+  if (unoFuente.includes('jidPrivado') && pokerFuente.includes('jidPrivado')) {
+    ok('los dos juegos juegan el turno en el privado del jugador')
+  } else {
+    mal('algún juego sigue jugando el turno en el grupo')
+  }
+
+  // El grupo tiene que mandar a jugar al privado, con palabras claras
+  const avisos = [unoFuente, pokerFuente].filter((fuente) => fuente.includes('Eso se juega en mi privado'))
+  if (avisos.length === 2) ok('los dos juegos mandan la jugada al privado desde el grupo')
+  else mal('algún juego no avisa que se juega por privado')
+
+  // La mesa no se destapa en el grupo: ahí solo queda el ganador
+  if (pokerFuente.includes('En el grupo solo queda el ganador')) {
+    ok('el póker deja el resultado en el privado y el ganador en el grupo')
+  } else {
+    mal('el póker sigue destapando la mesa en el grupo')
+  }
+
+  if (unoFuente.includes('El grupo se entera del ganador')) {
+    ok('UNO canta el ganador en el grupo')
+  } else {
+    mal('UNO no anuncia el ganador en el grupo')
+  }
 }
 
 // ───────────── 16b. Cabecera de arranque ─────────────

@@ -23,6 +23,7 @@ import {
   obtenerPoker,
   guardarPoker,
   borrarPoker,
+  todasLasPoker,
   obtenerUsuario,
   sumarMonedas,
   oroDisponible,
@@ -40,7 +41,7 @@ import {
 } from '../lib/poker.js'
 import { barajar } from '../lib/juegos.js'
 import { esGrupo, digitosJid, mencionDeParticipantes } from '../lib/grupo.js'
-import { participantesGrupo } from '../lib/privado.js'
+import { participantesGrupo, jidPrivado } from '../lib/privado.js'
 import { enviarManoEnGrupo } from '../lib/mano-grupo.js'
 import { enviarBotones, botonComando } from '../lib/botones.js'
 import { nombreLegible } from '../lib/economia.js'
@@ -59,6 +60,14 @@ const JUGADAS = new Set([
   'hold', 'guardar', 'conservar', 'keep',
   'draw', 'cambio', 'cambiar', 'robar',
   'stand', 'plantarse', 'quedarse', 'show',
+])
+
+/** Subcomandos de la mesa: abrir, sentarse, repartir y cerrar */
+const MESA_POKER = new Set([
+  'start', 'crear', 'new',
+  'join', 'unirse', 'entrar',
+  'go', 'empezar', 'repartir', 'deal', 'jugar',
+  'cancel', 'cancelar', 'cerrar',
 ])
 
 const REGLAS = `🃏 *PÓKER — REGLAS*
@@ -98,11 +107,11 @@ rueda (A-2-3-4-5) es la escalera más baja.
 2. En el grupo: \`/poker start 50\` abre la mesa
 3. En el grupo: \`/poker join\` para sentarte
 4. En el grupo: \`/poker go\` reparte
-5. \`/poker mano\` te muestra tu mano (mensaje de ver una vez)
-6. \`/poker hold 1 3 5\`, \`/poker draw\` o \`/poker stand\`
-7. \`/poker fold\` si te retiras
+5. En mi privado: \`/poker mano\` te muestra tus cartas
+6. En mi privado: \`/poker hold 1 3 5\`, \`/poker draw\` o \`/poker stand\`
+7. En mi privado: \`/poker fold\` si te retiras
 
-_Cuando todos terminan, la mesa se destapa en el grupo._`
+_Cuando todos cierran, el resultado llega a cada privado y el grupo solo canta al ganador._`
 
 /** ¿La mesa acepta jugadas? */
 function enJuego(estado) {
@@ -167,6 +176,35 @@ function mesaDeChat(chat) {
   return estado
 }
 
+/**
+ * Mesa en la que está sentado un jugador, escriba por donde escriba.
+ *
+ * La fila se guarda por chat, así que desde el privado hay que recorrer las
+ * mesas abiertas y comparar por número: el que se sentó en el grupo pudo
+ * quedar guardado como `@lid` y escribir después como número.
+ */
+function mesaDelJugador(jugador) {
+  const digitos = digitosJid(jugador)
+  if (!digitos) return null
+
+  for (const fila of todasLasPoker()) {
+    let crudo = null
+    try {
+      crudo = JSON.parse(fila.estado)
+    } catch {
+      continue
+    }
+
+    const estado = normalizarMesa(crudo)
+    if (!estado) continue
+
+    const sentado = estado.jugadores.find((j) => digitosJid(j.jid) === digitos)
+    if (sentado) return { chat: fila.chat, estado, jugador: sentado }
+  }
+
+  return null
+}
+
 /** Lineas de la tarjeta: cartas numeradas y la jugada que forman */
 function lineasManoPoker(estado, jugador) {
   const evaluada = evaluarMano(jugador.mano)
@@ -189,10 +227,13 @@ function pieJugadas(prefijo) {
 }
 
 /**
- * Manda la mano al grupo como tarjeta de ver una vez, solo para ese jugador.
- * El chat privado ya no participa: la mesa vive en el grupo.
+ * Manda la mano al privado del jugador.
+ *
+ * La mesa se arma en el grupo, pero las cartas solo las ve su dueño: el grupo
+ * no tiene forma de mostrar una mano a una sola persona, así que la mano y las
+ * jugadas viajan por el chat directo.
  */
-async function enviarManoAlGrupo({ sock, chat, jugador, estado, prefijo, nota = '' }) {
+async function enviarManoAlJugador({ sock, chat, jugador, estado, prefijo, nota = '' }) {
   return await enviarManoEnGrupo({
     sock,
     grupo: chat,
@@ -215,14 +256,31 @@ async function mencionEnGrupo(sock, chat, jugador) {
   }
 }
 
-/** Publica el progreso de la mesa en el grupo. No hay copias al privado. */
-async function anunciarProgreso({ sock, chat, texto, menciones = [] }) {
-  await sock.sendMessage(chat, { text: texto, mentions: menciones })
+/**
+ * Cuenta el avance de la mano en el privado de cada jugador.
+ *
+ * El grupo no se comenta: ahí solo se canta el ganador. El que acaba de jugar
+ * ya tiene su propia respuesta, así que se lo salta.
+ */
+async function anunciarProgreso({ sock, chat, estado, texto, excluir = null }) {
+  const saltear = excluir ? digitosJid(excluir) : null
+
+  for (const jugador of estado.jugadores) {
+    if (jugador.abandonado) continue
+    if (saltear && digitosJid(jugador.jid) === saltear) continue
+
+    try {
+      const destino = await jidPrivado(sock, chat, jugador.jid)
+      await sock.sendMessage(destino, { text: texto })
+    } catch {
+      // sin privado abierto se sigue con el resto
+    }
+  }
 }
 
 /**
  * Destapa la mesa: banca que descarta, comparación de todas las manos, pago
- * del bote y resultado en el grupo + privado de cada jugador.
+ * del bote, resultado al privado de cada jugador y ganador en el grupo.
  */
 async function destaparMesa({ sock, chat, estado, prefijo }) {
   const conservaBanca = indicesQueGuardaBanca(estado.banca)
@@ -275,11 +333,27 @@ async function destaparMesa({ sock, chat, estado, prefijo }) {
         (ganadores.length > 1 ? ` repartido: *${pagoPorGanador}* oro cada uno.` : ' para el ganador.')
       : ''
 
+  // El resultado completo va al privado de cada jugador: ahí se ve su mano,
+  // la de la banca y la de los demás
+  const detalle =
+    `🏁 *Mesa cerrada*\n\n${titulo}\n\n` +
+    `${lineas.join('\n')}` +
+    (pago ? `\n\n${pago}` : '')
+
+  for (const f of filas) {
+    try {
+      const destino = await jidPrivado(sock, chat, f.jid)
+      await sock.sendMessage(destino, { text: detalle })
+    } catch {
+      // sin privado abierto, el anuncio del grupo alcanza
+    }
+  }
+
+  // En el grupo solo queda el ganador
   await sock.sendMessage(chat, {
     text:
-      `🏁 *Mesa cerrada*\n\n${titulo}\n\n` +
-      `${lineas.join('\n')}` +
-      (pago ? `\n\n${pago}` : '') +
+      `${titulo}` +
+      (pago ? `\n${pago}` : '') +
       `\n\n_Nueva mesa: \`${prefijo}poker start <apuesta>\`_`,
   })
 }
@@ -301,7 +375,7 @@ async function cerrarMano({ sock, chat, jugador, estado, prefijo, cambiadas = 0 
     excluir: jugador.jid,
   })
 
-  await enviarManoAlGrupo({
+  await enviarManoAlJugador({
     sock,
     chat,
     jugador,
@@ -324,35 +398,56 @@ export default async ({ sock, jid, msg, args, sender, PREFIX }) => {
   const quien = sender || jid
   const grupal = esGrupo(jid)
 
-  // Póker se juega en el grupo: la mesa, las manos y las jugadas viven ahí.
+  // La mesa se arma en el grupo; las cartas y las jugadas van por privado.
+  // Desde el privado se busca la mesa donde está sentado el que escribe.
+  let chat = grupal ? jid : null
+  let mesa = grupal ? mesaDeChat(jid) : null
+  let jugadorSentado = null
+
   if (!grupal) {
+    const encontrada = mesaDelJugador(quien)
+    if (encontrada) {
+      chat = encontrada.chat
+      mesa = encontrada.estado
+      jugadorSentado = encontrada.jugador
+    }
+  }
+
+  // Abrir, sentarse y repartir se hacen donde está la gente
+  if (!grupal && MESA_POKER.has(sub)) {
     await sock.sendMessage(jid, {
       text:
-        '🎲 *El póker se juega en el grupo.*\n' +
-        `Abrí la mesa donde están los jugadores: \`${prefijo}poker start <apuesta>\`.\n` +
-        '_Tu mano llega al grupo como mensaje de ver una vez, solo para vos._',
+        '🎴 *La mesa se arma en el grupo.*\n' +
+        `Ahí van \`${prefijo}poker start <apuesta>\`, \`${prefijo}poker join\` y \`${prefijo}poker go\`.\n` +
+        '_Cuando reparte, tus cartas y tus jugadas llegan a este chat._',
     })
     return
   }
 
-  const mesa = mesaDeChat(jid)
+  // Las cartas no se cantan en el grupo
+  if (grupal && JUGADAS.has(sub)) {
+    await sock.sendMessage(jid, {
+      text: '🎴 Eso se juega en mi privado: ahí ves tus cartas y ahí cierras la mano.',
+      quoted: msg,
+    })
+    return
+  }
 
-  // Jugadas de la mano: corren en el grupo, junto a la mesa
+  // Jugadas de la mano: corren en el privado
   if (JUGADAS.has(sub)) {
-    const encontrada = mesa ? { chat: jid, estado: mesa } : null
-
-    if (!encontrada) {
+    if (!mesa) {
       await sock.sendMessage(jid, {
         text:
-          '❌ No hay mesa en este grupo.\n' +
+          '❌ No hay mesa tuya abierta.\n' +
           `_Abrí una con \`${prefijo}poker start <apuesta>\` o sentate con \`${prefijo}poker join\`._`,
         quoted: msg,
       })
       return
     }
 
-    const { chat, estado } = encontrada
-    const jugador = estado.jugadores.find((j) => j.jid === quien)
+    const estado = mesa
+    const jugador =
+      jugadorSentado || estado.jugadores.find((j) => digitosJid(j.jid) === digitosJid(quien))
 
     if (!jugador) {
       await sock.sendMessage(jid, {
@@ -377,7 +472,7 @@ export default async ({ sock, jid, msg, args, sender, PREFIX }) => {
 
     // Ver la mano
     if (sub === 'mano' || sub === 'hand' || sub === 'cartas') {
-      await enviarManoAlGrupo({ sock, chat, jugador, estado, prefijo })
+      await enviarManoAlJugador({ sock, chat, jugador, estado, prefijo })
       return
     }
 
@@ -452,7 +547,7 @@ export default async ({ sock, jid, msg, args, sender, PREFIX }) => {
         excluir: quien,
       })
 
-      await enviarManoAlGrupo({
+      await enviarManoAlJugador({
         sock,
         chat,
         jugador,
@@ -677,16 +772,12 @@ export default async ({ sock, jid, msg, args, sender, PREFIX }) => {
     guardarPoker(jid, estado)
 
     const mencion = await mencionEnGrupo(sock, jid, quien)
-    await anunciarProgreso({
-      sock,
-      chat: jid,
-      estado,
-      texto:
+    await sock.sendMessage(jid, {
+      text:
         `🙋 ${mencion.token} se sentó · *${estado.jugadores.length}/${MAX_JUGADORES}*.` +
         (delBanco > 0 ? `\n🏦 Del banco: *${delBanco}* oro.` : '') +
         `\n_Reparte con \`${prefijo}poker go\`._`,
-      menciones: [mencion.jid],
-      excluir: quien,
+      mentions: [mencion.jid],
     })
     return
   }
@@ -725,7 +816,7 @@ export default async ({ sock, jid, msg, args, sender, PREFIX }) => {
     const menciones = []
     let entregados = 0
     for (const jugador of estado.jugadores) {
-      const ok = await enviarManoAlGrupo({ sock, chat: jid, jugador, estado, prefijo })
+      const ok = await enviarManoAlJugador({ sock, chat: jid, jugador, estado, prefijo })
       if (ok) entregados++
       menciones.push(nombreLegible(jugador.jid, obtenerUsuario))
     }
@@ -737,9 +828,9 @@ export default async ({ sock, jid, msg, args, sender, PREFIX }) => {
         `│ Apuesta: *${estado.apuesta}* oro\n\n` +
         `🃏 Manos repartidas a: ${menciones.join(', ')}\n` +
         (entregados < estado.jugadores.length
-          ? `⚠️ A *${estado.jugadores.length - entregados}* no le salió la tarjeta: que pidan \`${prefijo}poker mano\`.\n`
+          ? `⚠️ A *${estado.jugadores.length - entregados}* no le salió la tarjeta: que pidan \`${prefijo}poker mano\` en mi privado.\n`
           : '') +
-        `\n✎ Acá mismo: \`${prefijo}poker hold 1 3 5\` · \`${prefijo}poker draw\` · \`${prefijo}poker stand\``,
+        `\n✎ Cada uno juega en mi privado: \`${prefijo}poker hold 1 3 5\` · \`${prefijo}poker draw\` · \`${prefijo}poker stand\``,
       quoted: msg,
     })
     return

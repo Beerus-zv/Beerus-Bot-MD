@@ -1,4 +1,5 @@
 import { obtenerMetadata, jidUsuario, digitosJid, mencionDeParticipantes } from '../lib/grupo.js'
+import { pnParaLid } from '../lib/owner.js'
 import {
   obtenerEconomia,
   sumarMonedas,
@@ -33,18 +34,19 @@ import {
 } from '../lib/uno.js'
 import { nombreLegible, formatearNumero } from '../lib/economia.js'
 import { enviarManoEnGrupo } from '../lib/mano-grupo.js'
+import { jidPrivado } from '../lib/privado.js'
 import { enviarBotones, botonComando } from '../lib/botones.js'
 import { log } from '../lib/logger.js'
 
 const AYUDA = `🃏 *UNO*
 
-*Todo se juega en el grupo:*
+*La mesa se arma en el grupo:*
 • \`/uno create <apuesta>\` - Crear partida
 • \`/uno join\` - Unirse a la partida
 • \`/uno start\` - Empezar la partida
 • \`/uno leave\` - Salir de la partida
 
-*Tus jugadas (también en el grupo):*
+*La partida corre en tu privado:*
 • \`/uno R7\` - Jugar rojo 7 (color + valor)
 • \`/uno AS\` - Azul skip · \`/uno VR\` verde reverse · \`/uno Y+2\` amarillo +2
 • \`/uno CV\` - Comodín verde · \`/uno C+A\` comodín +4 azul
@@ -58,7 +60,7 @@ const AYUDA = `🃏 *UNO*
 
 _R ojo · A zul · V erde · M amarillo · C comodín. S skip · R reverse · +2 · +4._
 
-_Tu mano llega al grupo como mensaje de ver una vez: solo vos la abrís._`
+_Tu mano llega por privado: nadie más la ve. En el grupo solo se anuncia el ganador._`
 
 /** JSON seguro: nunca lanza; devuelve el valor por defecto si el texto no sirve */
 function leerJson(texto, porDefecto = null) {
@@ -238,6 +240,12 @@ const COMANDOS_UNO = new Set([
   'top', 'leaderboard', 'ranking',
 ])
 
+/** Abren y llenan la mesa: se escriben donde está la gente, o sea en el grupo */
+const MESA = new Set(['create', 'crear', 'new', 'join', 'unirse', 'entrar', 'start', 'empezar', 'begin'])
+
+/** Se juegan en el privado: en el grupo no se cantan las cartas */
+const JUGADAS = new Set(['play', 'jugar', 'card', 'carta', 'draw', 'robar', 'pick', 'hand', 'mano', 'cards'])
+
 /**
  * Separa el color del principio del codigo: "R7" → { color: 'rojo', resto: '7' }.
  * Los nombres completos van primero porque AMARILLO tambien empieza por A.
@@ -386,6 +394,63 @@ async function mencionJugador(sock, grupo, jugador) {
   }
 }
 
+/**
+ * Nombre del jugador para los mensajes del privado.
+ *
+ * En el grupo la mención real se dibuja como una etiqueta porque el mensaje
+ * lleva `mentions`. En el privado no hay lista de participantes que resolver,
+ * así que la mención quedaría como un "@573208089136" suelto: acá va el nombre.
+ */
+function nombreDe(jugador) {
+  return `*${nombreLegible(jugador, obtenerUsuario)}*`
+}
+
+/**
+ * Formas en que puede llegar el mismo jugador.
+ *
+ * El que se unió en el grupo pudo quedar guardado como `@lid` o como
+ * `@s.whatsapp.net`, y el privado puede llegar con la otra forma. Se prueban
+ * todas antes de decir que no tiene partida.
+ */
+function candidatosJid(jugador) {
+  const lista = new Set()
+  const base = jidUsuario(jugador)
+  const digitos = digitosJid(base)
+
+  if (jugador) lista.add(String(jugador))
+  if (base) lista.add(base)
+  if (digitos) {
+    lista.add(`${digitos}@s.whatsapp.net`)
+    lista.add(`${digitos}@lid`)
+    const numero = pnParaLid(digitos)
+    if (numero) {
+      lista.add(`${numero}@s.whatsapp.net`)
+      lista.add(`${numero}@lid`)
+    }
+  }
+
+  return [...lista].filter(Boolean)
+}
+
+/**
+ * Busca la partida del jugador cuando escribe por privado.
+ *
+ * Devuelve también el JID tal como quedó guardado en la base: la jugada tiene
+ * que entrar con ese, no con la forma en la que llegó el mensaje.
+ *
+ * @returns {{partida: object, jugador: string}|null}
+ */
+function partidaEnPrivado(jugador) {
+  for (const candidato of candidatosJid(jugador)) {
+    // Sin grupo no hay mesa: una fila así no se puede jugar desde el privado
+    const mias = partidasDelJugador(candidato).filter((p) => p.grupo)
+    if (!mias.length) continue
+    const enCurso = mias.find((p) => p.estado === 'jugando')
+    return { partida: enCurso || mias[0], jugador: candidato }
+  }
+  return null
+}
+
 /** Lineas de la tarjeta: codigo, nombre y si la carta se puede jugar */
 function lineasMano({ mano, ultima, color }) {
   return mano.map((c) => {
@@ -395,12 +460,15 @@ function lineasMano({ mano, ultima, color }) {
 }
 
 /**
- * Manda la mano al grupo como tarjeta de ver una vez, solo para ese jugador.
- * Nunca sale del grupo: la partida vive en el chat donde se juega.
+ * Manda la mano al jugador por privado.
  *
- * @returns {Promise<boolean>} true si la tarjeta salio
+ * La partida corre en el chat directo de cada jugador: el grupo solo ve la mesa
+ * abierta y, al final, quién ganó. Es el único lugar donde la mano no la puede
+ * leer nadie más.
+ *
+ * @returns {Promise<boolean>} true si la mano salió
  */
-async function enviarManoAlGrupo({ sock, grupo, jugador, turno = false, nota = '' }) {
+async function enviarManoAlJugador({ sock, grupo, jugador, turno = false, nota = '' }) {
   const actual = partidaDeGrupo(grupo)
   if (!actual || actual.estado !== 'jugando') return false
 
@@ -415,7 +483,7 @@ async function enviarManoAlGrupo({ sock, grupo, jugador, turno = false, nota = '
     ? jugables.length
       ? `Jugá con /uno R7 · robar con /uno draw · ${textoTiempo()} de turno`
       : `No tenés carta jugable: robá con /uno draw · ${textoTiempo()} de turno`
-    : 'Esperá tu turno: te aviso en el grupo cuando te toque'
+    : 'Esperá tu turno: te aviso por acá cuando te toque'
 
   return await enviarManoEnGrupo({
     sock,
@@ -429,39 +497,42 @@ async function enviarManoAlGrupo({ sock, grupo, jugador, turno = false, nota = '
   })
 }
 
-/** Pie de los mensajes del grupo: carta superior, turno y tiempo */
-async function pieTurno({ sock, grupo, partida, turno }) {
-  const mencion = await mencionJugador(sock, grupo, turno)
+/** Pie del turno: carta superior y tiempo. Va al privado, sin menciones */
+function pieTurno(partida) {
   const ultima = leerUltima(partida.ultima)
-  return {
-    texto:
-      `❀ *Carta superior* » ${etiquetaCarta(ultima)}\n` +
-      `✦ *Turno* » ${mencion.token}\n` +
-      `│ ⌛ Tiene *${textoTiempo()}* para jugar.`,
-    menciones: [mencion.jid],
-  }
+  return (
+    `❀ *Carta superior* » ${etiquetaCarta(ultima)}\n` +
+    `│ ⌛ Tenés *${textoTiempo()}* para jugar.`
+  )
 }
 
 /**
- * Publica el turno en el grupo, envía la mano por privado y arranca el reloj.
+ * Anuncia el turno en el privado del jugador, le manda su mano y arranca el reloj.
+ *
+ * El grupo no se entera de nada: la partida corre en los privados. Por eso acá
+ * no hay menciones ni mensajes públicos.
+ *
  * @param {object} opciones
  * @param {string} opciones.encabezado linea principal (jugada, robo, salida...)
  * @param {string} [opciones.detalle] linea extra (efecto de la carta)
- * @param {string[]} [opciones.menciones] JIDs que aparecen en el encabezado
  */
-async function anunciarTurno({ sock, grupo, turno, encabezado, detalle = '', menciones = [], nota = '' }) {
+async function anunciarTurno({ sock, grupo, turno, encabezado, detalle = '', nota = '' }) {
   const partida = partidaDeGrupo(grupo)
   if (!partida || partida.estado !== 'jugando') return
 
-  const pie = await pieTurno({ sock, grupo, partida, turno })
-  const publico = `${encabezado}${detalle ? `\n${detalle}` : ''}\n\n${pie.texto}`
-  await sock.sendMessage(grupo, {
-    text: publico,
-    mentions: [...menciones, ...pie.menciones],
-  })
+  const texto = `${encabezado}${detalle ? `\n${detalle}` : ''}\n\n${pieTurno(partida)}`
 
-  // La mano del que tiene el turno va al grupo como tarjeta de ver una vez
-  await enviarManoAlGrupo({ sock, grupo, jugador: turno, turno: true, nota })
+  try {
+    const destino = await jidPrivado(sock, grupo, turno)
+    await sock.sendMessage(destino, { text: texto })
+  } catch {
+    // Sin privado abierto el turno se avisa en la mesa, con la mención: es
+    // preferible que el jugador se entere a que la partida quede trabada
+    const mencion = await mencionJugador(sock, grupo, turno)
+    await sock.sendMessage(grupo, { text: texto, mentions: [mencion.jid] })
+  }
+
+  await enviarManoAlJugador({ sock, grupo, jugador: turno, turno: true, nota })
   programarTurno({ sock, grupo, jugador: turno })
 }
 
@@ -534,30 +605,24 @@ async function jugarPorTiempo({ sock, grupo, jugador }) {
 
   actualizarPartidaUno(partida.id, { turno })
 
-  const mencion = await mencionJugador(sock, grupo, jugador)
+  const nombre = nombreDe(jugador)
   const encabezado = puedeJugar
-    ? `✿ ⌛ ${mencion.token} se quedó sin tiempo y robó una carta.`
+    ? `✿ ⌛ ${nombre} se quedó sin tiempo y robó una carta.`
     : robada
-      ? `✿ ${mencion.token} ha robado una carta que no puede jugar y pasa su turno.`
-      : `✿ ${mencion.token} se quedó sin tiempo y pasa su turno.`
+      ? `✿ ${nombre} ha robado una carta que no puede jugar y pasa su turno.`
+      : `✿ ${nombre} se quedó sin tiempo y pasa su turno.`
 
-  // Su mano actualizada (con la carta robada) va al grupo como tarjeta privada
-  await enviarManoAlGrupo({ sock, grupo, jugador, nota })
+  // Su mano actualizada (con la carta robada) va a su privado
+  await enviarManoAlJugador({ sock, grupo, jugador, nota })
 
-  await anunciarTurno({
-    sock,
-    grupo,
-    turno,
-    encabezado,
-    menciones: [mencion.jid],
-  })
+  await anunciarTurno({ sock, grupo, turno, encabezado })
 }
 
 export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) => {
   const prefijo = PREFIX?.[0] ?? '/'
   let sub = String(args[0] || 'help').toLowerCase()
   let resto = args.slice(1)
-  const quien = sender || jid
+  let quien = sender || jid
 
   // Codigo corto suelto: `/uno R7` es lo mismo que `/uno play R7`
   if (!COMANDOS_UNO.has(sub)) {
@@ -568,20 +633,46 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
     }
   }
 
-  // UNO se juega en el grupo y en ningun otro lado: la partida, las manos y
-  // las jugadas viven en el mismo chat. Nada de copias al privado.
-  if (!esG) {
+  // La mesa se arma en el grupo; la partida corre en el privado de cada
+  // jugador. Acá se resuelve de qué partida habla el que escribe: en el grupo
+  // es la del grupo, en el privado es la suya.
+  let grupo = null
+  let partida = null
+
+  if (esG) {
+    grupo = jid
+    partida = partidaDeGrupo(grupo)
+  } else {
+    const mia = partidaEnPrivado(quien)
+    if (mia) {
+      partida = mia.partida
+      grupo = mia.partida.grupo || null
+      // La jugada tiene que entrar con el JID guardado, no con la forma en la
+      // que llegó el privado (LID y número son la misma persona)
+      quien = mia.jugador
+    }
+  }
+
+  // La mesa se abre y se llena donde está la gente: eso no tiene sentido por privado
+  if (!esG && MESA.has(sub)) {
     await sock.sendMessage(jid, {
       text:
-        '🎲 *UNO se juega en el grupo.*\n' +
-        'Abrí la partida donde están los jugadores: `/uno create`, `/uno join` y `/uno start`.\n' +
-        '_Las manos llegan al grupo como mensaje de ver una vez, solo para su dueño._',
+        '🎴 *La mesa se arma en el grupo.*\n' +
+        'Ahí van `/uno create`, `/uno join` y `/uno start`.\n' +
+        '_Cuando arranca, tu mano y tus jugadas llegan a este chat._',
+      quoted: msg,
     })
     return
   }
 
-  const partida = partidaDeGrupo(jid)
-  const grupo = jid
+  // Las cartas no se cantan en el grupo: la partida vive en el privado
+  if (esG && JUGADAS.has(sub)) {
+    await sock.sendMessage(jid, {
+      text: '🎴 Eso se juega en mi privado: ahí te llega la mano y ahí cantás la carta.',
+      quoted: msg,
+    })
+    return
+  }
 
   // ───────────── Crear partida ─────────────
   if (sub === 'create' || sub === 'crear' || sub === 'new') {
@@ -722,20 +813,25 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
       lista.push(`• ${mencion.token} — ${manos.get(j.jid).length} cartas`)
     }
 
+    // La mesa se anuncia en el grupo; la mano de cada uno sale por privado
+    await sock.sendMessage(jid, {
+      text:
+        `✿ *¡Empieza la partida de UNO!*\n\n${lista.join('\n')}\n\n` +
+        '🔒 Cada mano llega a su privado.\n' +
+        '│ Jugá ahí con `/uno R7` (color + valor).',
+      mentions: menciones,
+    })
+
     await anunciarTurno({
       sock,
       grupo: jid,
       turno: jugadores[0].jid,
-      encabezado: `✿ *¡Empieza la partida de UNO!*\n\n${lista.join('\n')}`,
-      detalle:
-        '🔒 Cada mano llega al grupo como mensaje de ver una vez.\n' +
-        '│ Jugá con `/uno R7` (color + valor) acá mismo.',
-      menciones,
+      encabezado: '✿ *¡Empieza la partida!* Arranca tu turno.',
     })
 
-    // El resto de jugadores recibe su mano inicial, también en el grupo
+    // El resto recibe su mano inicial en su propio chat
     for (const j of jugadores.slice(1)) {
-      await enviarManoAlGrupo({ sock, grupo: jid, jugador: j.jid })
+      await enviarManoAlJugador({ sock, grupo: jid, jugador: j.jid })
     }
     return
   }
@@ -753,7 +849,7 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
       return
     }
 
-    await enviarManoAlGrupo({
+    await enviarManoAlJugador({
       sock,
       grupo,
       jugador: quien,
@@ -809,7 +905,7 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
           '`/uno Y+2` amarillo +2 · `/uno CV` comodín verde · `/uno C+A` comodín +4 azul',
         quoted: msg,
       })
-      await enviarManoAlGrupo({
+      await enviarManoAlJugador({
         sock,
         grupo,
         jugador: quien,
@@ -920,7 +1016,16 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
         `💰 Puntos: *${puntos}*` +
         (apuesta ? `\n💵 Premio: *${formatearNumero(apuesta * (jugadores.length - 1))}* oro` : '')
 
+      // El grupo se entera del ganador; el ganador lo ve también en su privado
       await sock.sendMessage(grupo, { text: resultado })
+      try {
+        const destino = await jidPrivado(sock, grupo, quien)
+        await sock.sendMessage(destino, {
+          text: `🏆 *¡Ganaste la partida de UNO!*\n💰 Puntos: *${puntos}*`,
+        })
+      } catch {
+        // sin privado abierto, el anuncio del grupo alcanza
+      }
       return
     }
 
@@ -935,8 +1040,7 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
 
     actualizarPartidaUno(partida.id, { turno })
 
-    const mencion = await mencionJugador(sock, grupo, quien)
-    const encabezado = `✿ *¡${mencion.token} ha jugado ${etiquetaCarta(carta)}!*`
+    const encabezado = `✿ *¡${nombreDe(quien)} ha jugado ${etiquetaCarta(carta)}!*`
 
     const efectos = []
     if (carta.tipo === '+4') efectos.push('│ +4 » El siguiente roba 4 cartas y pierde el turno.')
@@ -955,12 +1059,11 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
       turno,
       encabezado,
       detalle: efectos.join('\n'),
-      menciones: [mencion.jid],
     })
 
     // La mano se entrega en el grupo: al afectado (+2/+4) y al que jugó
     if (afectado && afectado !== turno) {
-      await enviarManoAlGrupo({
+      await enviarManoAlJugador({
         sock,
         grupo,
         jugador: afectado,
@@ -970,7 +1073,7 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
 
     // Quien jugó también recibe su mano actualizada, sin turno
     if (quien !== turno && quien !== afectado) {
-      await enviarManoAlGrupo({
+      await enviarManoAlJugador({
         sock,
         grupo,
         jugador: quien,
@@ -1016,10 +1119,10 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
 
     const ultima = leerUltima(partida.ultima)
     const puedeJugar = esValida(carta, ultima, partida.color)
-    const mencion = await mencionJugador(sock, grupo, quien)
+    const nombre = nombreDe(quien)
     const encabezado = puedeJugar
-      ? `✿ ${mencion.token} ha robado una carta y pasa su turno.`
-      : `✿ ${mencion.token} ha robado una carta que no puede jugar y pasa su turno.`
+      ? `✿ ${nombre} ha robado una carta y pasa su turno.`
+      : `✿ ${nombre} ha robado una carta que no puede jugar y pasa su turno.`
 
     reiniciarTiempos(grupo)
 
@@ -1028,13 +1131,12 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
       grupo,
       turno,
       encabezado,
-      menciones: [mencion.jid],
       nota: turno === quien ? `📥 Robaste ${etiquetaCarta(carta)}.` : '',
     })
 
     // La carta robada y la mano van al grupo, solo para ese jugador
     if (turno !== quien) {
-      await enviarManoAlGrupo({
+      await enviarManoAlJugador({
         sock,
         grupo,
         jugador: quien,
@@ -1091,7 +1193,7 @@ export default async ({ sock, jid, msg, args, sender, PREFIX, esGrupo: esG }) =>
         const turno = siguienteTurno(jugadores, quien, partida.direccion)
         actualizarPartidaUno(partida.id, { turno })
         reiniciarTiempos(grupo)
-        await anunciarTurno({ sock, grupo, turno, encabezado, menciones: [mencion.jid] })
+        await anunciarTurno({ sock, grupo, turno, encabezado })
         return
       }
     }
