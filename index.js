@@ -62,7 +62,16 @@ const CATEGORIAS_COSTO_ORO = new Set(['gacha', 'descargas', 'entretenimiento', '
 
 // ───────────── Configuración ─────────────
 import { BOT_NAME, PREFIX, AUTH_DIR, MENCIONES_BOT, LOG_LEVEL, METODO_VINCULACION, NUMERO_VINCULACION, NAVEGADOR_WA } from './config.js'
-import { elegirVinculacion, navegadorVinculacion, esperar, ESPERA_CODIGO_MS } from './lib/vinculacion.js'
+import {
+  elegirVinculacion,
+  navegadorVinculacion,
+  esperar,
+  ESPERA_CODIGO_MS,
+  codigoPlano,
+  avisoDeNumero,
+  formatearNumero,
+} from './lib/vinculacion.js'
+import { anotarVinculacion } from './lib/diagnostico.js'
 import { crearLogger } from './lib/logger-baileys.js'
 
 
@@ -1236,6 +1245,19 @@ async function startBot() {
       numeroConfig: NUMERO_VINCULACION,
       argv: process.argv.slice(2),
     })
+  }
+
+  // Un digito de menos pasa la validacion del estandar (8 a 15 digitos), el
+  // codigo se genera, y el telefono contesta \"comprueba que el numero de
+  // telefono es correcto\". Se revisa el largo del pais antes de abrir socket:
+  // el aviso queda en la consola del panel, que es lo unico que se ve a mano.
+  const avisoNumero = vinculacion?.metodo === 'codigo' ? avisoDeNumero(vinculacion.numero) : null
+  if (avisoNumero) {
+    log.titulo('Vinculación')
+    log.aviso(`El número ${formatearNumero(vinculacion.numero)} no cuadra.`)
+    for (const fila of avisoNumero.split('\n').filter(Boolean)) log.aviso(fila)
+    log.aviso('Corrige NUMERO_VINCULACION (config.js o .env) y reinicia.')
+    anotarVinculacion('principal', `numero rechazado ${vinculacion.numero}`)
   }
 
   // Un intento de vinculacion por codigo deja `me` y `pairingCode` escritos

@@ -1535,15 +1535,27 @@ seccion('Ver una vez')
     mal('el cache no arma las dos claves', claves.join(', '))
   }
 
-  // Un ver una vez se reconoce por el flag, con o sin envoltorio
+  // Un ver una vez se reconoce por el flag, con o sin envoltorio, y el video
+  // que se borra llega como `ptvMessage`, no como `videoMessage`.
   const conEnvoltorio = veruna.verUnaVezDe({
     viewOnceMessageV2: { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } } },
   })
-  const suelto = veruna.verUnaVezDe({ videoMessage: { viewOnce: true, mimetype: 'video/mp4' } })
-  if (conEnvoltorio?.tipo === 'image' && suelto?.tipo === 'video') {
-    ok('ver una vez se detecta envuelto y suelto')
+  const ptv = veruna.verUnaVezDe({ ptvMessage: { viewOnce: true, mimetype: 'video/mp4' } })
+  const suelto = veruna.verUnaVezDe({ audioMessage: { viewOnce: true, mimetype: 'audio/ogg' } })
+  if (
+    conEnvoltorio?.tipo === 'imageMessage' &&
+    ptv?.tipo === 'ptvMessage' &&
+    suelto?.tipo === 'audioMessage'
+  ) {
+    ok('ver una vez se detecta envuelto, como ptv y como audio')
   } else {
-    mal('no se detecta el ver una vez', `${conEnvoltorio?.tipo} / ${suelto?.tipo}`)
+    mal('no se detecta el ver una vez', `${conEnvoltorio?.tipo} / ${ptv?.tipo} / ${suelto?.tipo}`)
+  }
+
+  if (veruna.tipoDescarga('ptvMessage') === 'video') {
+    ok('el ptv se baja con las claves de video')
+  } else {
+    mal('el ptv no se mapea a video')
   }
 
   // La captura tiene que correr al recibir, no al pedir el revelado
@@ -1564,6 +1576,13 @@ seccion('Ver una vez')
     ok('.revelar consulta el cache antes de descargar')
   } else {
     mal('.revelar descarga antes de mirar el cache')
+  }
+
+  // El ptv se reenvia como video normal y el descriptor permite reintentar
+  if (revelarFuente.includes('ptvMessage') && revelarFuente.includes('downloadContentFromMessage')) {
+    ok('.revelar reenvia el ptv y reintenta con el descriptor guardado')
+  } else {
+    mal('.revelar no cubre el ptv o el descriptor')
   }
 
   // El archivo se guarda una sola vez y las claves apuntan a el
