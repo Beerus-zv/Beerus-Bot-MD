@@ -1081,6 +1081,9 @@ let vinculacion = null
 let authSesion = null
 // El banner se imprime una sola vez: las reconexiones no repiten la caja.
 let bannerMostrado = false
+// El atajo de stdin para pedir otro codigo se engancha una sola vez: startBot
+// vuelve a correr en cada reconexion y los listeners se acumularian.
+let stdinVinculacionEnganchado = false
 
 const MAX_INTENTOS = 15
 const ESPERA_BASE = 3000
@@ -1235,8 +1238,11 @@ async function startBot() {
   // rechazar la vinculacion.
   fijarVersionWhatsApp(version)
 
-  // Si hay credenciales guardadas no se pregunta por el metodo de vinculacion
-  const tieneSesionGuardada = tieneSesion
+  // La marca de sesion completa es `account`. Un intento de codigo fallido
+  // deja `me` y `pairingCode` en disco sin cuenta: mirando solo la fila de
+  // creds, tras el primer intento el bot se cree vinculado, se salta la
+  // eleccion de metodo y vuelve a QR para siempre.
+  const tieneSesionGuardada = tieneSesion && Boolean(state.creds.account)
 
   // Solo si NO hay sesión guardada Y no se ha elegido método: preguntar QR/código
   if (!tieneSesionGuardada && !vinculacion) {
@@ -1248,14 +1254,14 @@ async function startBot() {
   }
 
   // Un digito de menos pasa la validacion del estandar (8 a 15 digitos), el
-  // codigo se genera, y el telefono contesta \"comprueba que el numero de
-  // telefono es correcto\". Se revisa el largo del pais antes de abrir socket:
+  // codigo se genera, y el telefono contesta "comprueba que el numero de
+  // telefono es correcto". Se revisa el largo del pais antes de abrir socket:
   // el aviso queda en la consola del panel, que es lo unico que se ve a mano.
   const avisoNumero = vinculacion?.metodo === 'codigo' ? avisoDeNumero(vinculacion.numero) : null
   if (avisoNumero) {
     log.titulo('Vinculación')
     log.aviso(`El número ${formatearNumero(vinculacion.numero)} no cuadra.`)
-    for (const fila of avisoNumero.split('\n').filter(Boolean)) log.aviso(fila)
+    for (const fila of avisoNumero.split('\n').filter(Boolean)) log.aviso(fila.replace(/\*/g, ''))
     log.aviso('Corrige NUMERO_VINCULACION (config.js o .env) y reinicia.')
     anotarVinculacion('principal', `numero rechazado ${vinculacion.numero}`)
   }
@@ -1357,7 +1363,39 @@ async function startBot() {
   // Estado de la conexión
   let codigoSolicitado = false
 
+  // Traza del emparejamiento por codigo. WhatsApp manda un nodo
+  // `link_code_companion_reg` con las claves del dispositivo cuando el telefono
+  // acepta el codigo. Si nunca llega, el telefono no proceso nada (numero
+  // equivocado); si llega y la conexion cierra con 401, el servidor rechazo el
+  // registro. Los dos casos se ven iguales sin esta linea.
+  sock.ev.on('CB:notification', (nodo) => {
+    try {
+      const hijos = Array.isArray(nodo?.content) ? nodo.content : [nodo?.content]
+      for (const hijo of hijos) {
+        if (hijo?.tag !== 'link_code_companion_reg') continue
+        const campos = (Array.isArray(hijo.content) ? hijo.content : [])
+          .map((c) => c?.tag)
+          .filter(Boolean)
+        const detalle = campos.length ? campos.join(' ') : 'vacio'
+        log.sistema(`Vinculación: companion_reg [${detalle}]`)
+        anotarVinculacion('principal', `companion_reg [${detalle}]`)
+      }
+    } catch {
+      // la traza no puede romper el socket
+    }
+  })
+
   sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+    if (connection || lastDisconnect || qr) {
+      const codigoCorte = lastDisconnect?.error?.output?.statusCode
+      anotarVinculacion(
+        'principal',
+        `connection=${connection ?? '-'}${qr ? ' qr' : ''}` +
+          `${codigoCorte ? ` status=${codigoCorte}` : ''}` +
+          `${lastDisconnect?.error?.message ? ` (${lastDisconnect.error.message})` : ''}`
+      )
+    }
+
     if (qr) {
       // Un QR en un socket que ya tenia la vinculacion completa (`account`)
       // significa que el servidor no reconoce este dispositivo: el telefono
@@ -1374,7 +1412,7 @@ async function startBot() {
         return
       }
 
-      if (vinculacion?.metodo === 'codigo') {
+      if (vinculacion?.metodo === 'codigo' && !avisoNumero) {
         // El primer evento qr indica que el socket está listo para pedir el código
         if (!codigoSolicitado) {
           codigoSolicitado = true
@@ -1384,11 +1422,16 @@ async function startBot() {
               // carrera que la respuesta `pair-device` y se pierde.
               await esperar(ESPERA_CODIGO_MS)
               const codigo = await sock.requestPairingCode(vinculacion.numero)
+              // Sin guion: el campo del telefono ya lo pone solo y copiar el
+              // codigo con el guion lo deja incompleto.
+              const plano = codigoPlano(codigo)
               log.titulo('Vinculación')
-              log.codigo(codigo)
+              log.codigo(plano)
+              anotarVinculacion('principal', `codigo entregado ${plano.slice(0, 2)}${'•'.repeat(6)}`)
             } catch (err) {
               codigoSolicitado = false
               log.error('No se pudo generar el código de vinculación', err)
+              anotarVinculacion('principal', `fallo al pedir codigo · ${err?.message || err}`)
             }
           })()
         }
@@ -1510,6 +1553,35 @@ async function startBot() {
       programarReconexion(espera)
     }
   })
+
+  // La consola de un panel escribe al stdin del proceso y, sin TTY, nadie la
+  // lee: cuando el codigo vence hay que reiniciar el bot para pedir otro. Con
+  // una linea cualquiera (Enter) se pide un codigo nuevo sobre el mismo socket.
+  if (
+    !process.stdin.isTTY &&
+    !stdinVinculacionEnganchado &&
+    vinculacion?.metodo === 'codigo' &&
+    !avisoNumero
+  ) {
+    stdinVinculacionEnganchado = true
+    let pidiendo = false
+    process.stdin.setEncoding('utf8')
+    process.stdin.on('data', async () => {
+      if (pidiendo || !socketActivo || socketActivo.authState.creds.account) return
+      pidiendo = true
+      try {
+        const codigo = codigoPlano(await socketActivo.requestPairingCode(vinculacion.numero))
+        codigoSolicitado = true
+        log.titulo('Vinculación')
+        log.codigo(codigo)
+        anotarVinculacion('principal', `codigo entregado ${codigo.slice(0, 2)}${'•'.repeat(6)} (nuevo)`)
+      } catch (err) {
+        log.aviso(`No pude pedir otro código: ${err?.message || err}`)
+      } finally {
+        pidiendo = false
+      }
+    })
+  }
 
   // Mensajes entrantes
 // ─── Antispam (referencia MEGA-MD) ───
