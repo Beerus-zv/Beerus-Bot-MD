@@ -1570,6 +1570,51 @@ seccion('Stickers')
       else mal('el sticker animado pierde la animacion al firmarse')
       fs.rmSync(tmpAnim, { force: true })
     }
+
+    // Un video liviano tiene que salir fluido. El presupuesto se tomaba como el
+    // menor entre el ajuste y el peso del MP4, y un WebP animado pesa mucho mas
+    // que el MP4 del que sale: el motor entraba bajando los fps, no la calidad,
+    // y un clip de 80 KB salia a 8 fps. Se mide el WebP resultante en frames
+    // por segundo.
+    const { presupuestoPara, stickerDesdeVideoInfo } = await import('./lib/multimedia.js')
+    if (presupuestoPara(80 * 1024) > 80 * 1024) {
+      ok('el presupuesto del sticker no se ata al peso del video de origen')
+    } else {
+      mal('el presupuesto sigue atado al peso del origen', String(presupuestoPara(80 * 1024)))
+    }
+
+    const tmpClip = path.join(os.tmpdir(), `verify-fps-${process.pid}.mp4`)
+    spawnSync(
+      'ffmpeg',
+      [
+        '-y', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30:duration=2',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30',
+        '-pix_fmt', 'yuv420p', '-an', tmpClip,
+      ],
+      { stdio: 'ignore' }
+    )
+    if (fs.existsSync(tmpClip)) {
+      const origen = fs.readFileSync(tmpClip)
+      const salida = await stickerDesdeVideoInfo(origen)
+      let frames = 0
+      let ms = 0
+      for (let i = 12; i + 8 <= salida.buffer.length; ) {
+        const nombre = salida.buffer.toString('ascii', i, i + 4)
+        const tam = salida.buffer.readUInt32LE(i + 4)
+        if (nombre === 'ANMF' && tam >= 16) {
+          frames++
+          ms += salida.buffer.readUIntLE(i + 8 + 12, 3)
+        }
+        i += 8 + tam + (tam & 1)
+      }
+      const fps = ms > 0 ? frames / (ms / 1000) : 0
+      if (fps >= 20) {
+        ok(`un video de ${(origen.length / 1024).toFixed(0)} KB sale a ${fps.toFixed(0)} fps`)
+      } else {
+        mal('un video liviano sale a bajos fps', `${fps.toFixed(1)} fps`)
+      }
+      fs.rmSync(tmpClip, { force: true })
+    }
   }
 }
 
