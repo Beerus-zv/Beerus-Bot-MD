@@ -24,7 +24,9 @@ graphify/
 
 # Instrucciones locales del agente
 AGENTS.md
+.understandignore
 
 #OpenCode
 .opencode/
 .agents/
+.ua/

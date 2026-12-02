@@ -92,6 +92,35 @@ for (const archivo of ENTRADA) {
   else mal(`sintaxis ${archivo}`, (r.stderr || '').trim().split('\n').slice(0, 3).join('\n   '))
 }
 
+// El azar (barajar) estaba copiado en seis archivos. Una sola copia, en azar.js
+{
+  const fuentes = []
+  const recorrer = (dir) => {
+    for (const entrada of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entrada.name.startsWith('.') || entrada.name === 'node_modules' || entrada.name === 'tmp') continue
+      const ruta = path.join(dir, entrada.name)
+      if (entrada.isDirectory()) recorrer(ruta)
+      else if (entrada.name.endsWith('.js') || entrada.name.endsWith('.mjs')) fuentes.push(ruta)
+    }
+  }
+  recorrer(RAIZ)
+  const definiciones = fuentes.filter((f) => /function\s+barajar\s*\(/.test(fs.readFileSync(f, 'utf8')))
+  if (definiciones.length === 1 && definiciones[0].endsWith(path.join('lib', 'azar.js'))) {
+    ok('barajar vive en un solo archivo (lib/azar.js)')
+  } else {
+    mal('barajar sigue copiado', definiciones.map((f) => path.relative(RAIZ, f)).join(', ') || 'ninguna copia')
+  }
+
+  const azar = await import('./lib/azar.js')
+  const original = [1, 2, 3, 4, 5]
+  const copia = azar.barajar(original)
+  if (copia !== original && copia.length === original.length && original.join() === '1,2,3,4,5') {
+    ok('barajar devuelve una copia y deja la lista original intacta')
+  } else {
+    mal('barajar toca la lista original')
+  }
+}
+
 // ───────────── 2. Carga de comandos ─────────────
 seccion('Comandos')
 const archivosComando = fs

@@ -14,6 +14,7 @@
  * fabricarBusquedaNSFW(fuente) reusa /rule34 con esa fuente preferida
  * (danbooru, e621).
  */
+import { barajar } from '../lib/azar.js'
 import { esGrupo, obtenerMetadata, resolverObjetivo, tokenMencion } from '../lib/grupo.js'
 import { nsfwActivo, ultimoUso, marcarUso } from '../database/db.js'
 import { recargaActiva } from '../lib/economia.js'
@@ -32,15 +33,6 @@ function mensajeModoApagado() {
   )
 }
 
-/** Baraja sin tocar la lista original */
-function barajar(lista) {
-  const copia = [...lista]
-  for (let i = copia.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1))
-    ;[copia[i], copia[j]] = [copia[j], copia[i]]
-  }
-  return copia
-}
 
 /** Extensiones que viajan como GIF/video de WhatsApp */
 const ANIMADAS = ['gif', 'mp4']

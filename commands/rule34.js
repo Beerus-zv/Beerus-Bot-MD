@@ -7,6 +7,7 @@
  *
  * El post se envia como imagen (o video si es GIF/MP4) con sus tags y score.
  */
+import { barajar } from '../lib/azar.js'
 import { nsfwActivo, ultimoUso, marcarUso } from '../database/db.js'
 import { buscarNSFW, postRecibibles, descargarPost, extensionReal, mejoresPosts, TAGS_AZAR, sinRepetir, marcarVisto } from '../lib/nsfw.js'
 import { mimeDe } from '../lib/descargas.js'
@@ -63,15 +64,6 @@ export const AYUDA =
   `_El modo NSFW debe estar activado:_ \`/nsfw on\`_ (admins)_\n` +
   `_Tags por defecto si no se especifican: ${TAGS_AZAR.slice(0, 3).join(', ')}..._`
 
-/** Baraja sin tocar la lista original */
-function barajar(lista) {
-  const copia = [...lista]
-  for (let i = copia.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1))
-    ;[copia[i], copia[j]] = [copia[j], copia[i]]
-  }
-  return copia
-}
 
 /** Sale por donde la recarga o el modo NSFW bloquean; '' = puede seguir */function bloqueos(quien, chat, recarga) {
   if (!nsfwActivo(chat)) {
