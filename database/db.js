@@ -407,13 +407,42 @@ export function pagarConBanco(jid, monto, tipo = '', motivo = '') {
 
 // Modos
 const MODO_DEFAULT = { bot: 1, economia: 1, gacha: 1, onlyadmin: 0, autoreact: 0, autoread: 1, rpg: 1, juegos: 1, antistatus: 0, anticall: 0 }
+
+/**
+ * Cache de lectura de lo que se consulta en cada mensaje.
+ *
+ * `modoChat` se pide hasta tres veces por mensaje, `obtenerAjuste` otras tantas
+ * y `obtenerAfk` una. Todas eran consultas nuevas a SQLite. El TTL corto es a
+ * propósito: los sub-bots y el proceso principal comparten el mismo archivo, así
+ * que un valor escrito por otro proceso tiene que llegar solo en unos segundos.
+ */
+const TTL_LECTURA_MS = 3000
+const MAX_LECTURAS = 5000
+const lecturas = new Map()
+
+function leerCacheado(clave, calcular) {
+  const guardado = lecturas.get(clave)
+  if (guardado && guardado.expira > Date.now()) return guardado.valor
+  const valor = calcular()
+  if (lecturas.size >= MAX_LECTURAS) lecturas.clear()
+  lecturas.set(clave, { valor, expira: Date.now() + TTL_LECTURA_MS })
+  return valor
+}
+
+function olvidarLectura(clave) {
+  lecturas.delete(clave)
+}
+
 export function modoChat(chat, modo) {
-  const fila = prep('SELECT activo FROM modos_chat WHERE chat = ? AND modo = ?').get(chat, modo)
-  if (fila) return Boolean(fila.activo)
-  return Boolean(MODO_DEFAULT[modo] ?? 0)
+  return leerCacheado(`modo\u0000${chat}\u0000${modo}`, () => {
+    const fila = prep('SELECT activo FROM modos_chat WHERE chat = ? AND modo = ?').get(chat, modo)
+    if (fila) return Boolean(fila.activo)
+    return Boolean(MODO_DEFAULT[modo] ?? 0)
+  })
 }
 export function configurarModo(chat, modo, activo) {
   prep('INSERT INTO modos_chat (chat, modo, activo) VALUES (?, ?, ?) ON CONFLICT(chat, modo) DO UPDATE SET activo = excluded.activo').run(chat, modo, activo ? 1 : 0)
+  olvidarLectura(`modo\u0000${chat}\u0000${modo}`)
 }
 /** true si algun chat tiene ese modo activado (para ajustes globales como antistatus) */
 export function algunModoActivo(modo) {
@@ -485,9 +514,11 @@ export function configurarAntilink(jid, config = {}) {
 }
 
 // AFK
-export function marcarAfk(jid, motivo, chat) { prep('INSERT INTO afk (jid, motivo, chat) VALUES (?,?,?) ON CONFLICT(jid) DO UPDATE SET motivo=excluded.motivo, chat=excluded.chat, desde=datetime(\'now\',\'localtime\')').run(jid, motivo, chat) }
-export function obtenerAfk(jid) { return prep('SELECT * FROM afk WHERE jid = ?').get(jid) ?? null }
-export function quitarAfk(jid) { prep('DELETE FROM afk WHERE jid = ?').run(jid) }
+export function marcarAfk(jid, motivo, chat) { prep('INSERT INTO afk (jid, motivo, chat) VALUES (?,?,?) ON CONFLICT(jid) DO UPDATE SET motivo=excluded.motivo, chat=excluded.chat, desde=datetime(\'now\',\'localtime\')').run(jid, motivo, chat); olvidarLectura(`afk\u0000${jid}`) }
+export function obtenerAfk(jid) {
+  return leerCacheado(`afk\u0000${jid}`, () => prep('SELECT * FROM afk WHERE jid = ?').get(jid) ?? null)
+}
+export function quitarAfk(jid) { prep('DELETE FROM afk WHERE jid = ?').run(jid); olvidarLectura(`afk\u0000${jid}`) }
 
 // Cumpleanos
 export function guardarCumpleanos(jid, fecha) { prep('INSERT INTO cumpleanos (jid, fecha) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET fecha = excluded.fecha').run(jid, fecha); return fecha }
@@ -526,8 +557,13 @@ export function configurarWelcome(grupo, tipo, opts = {}) {
 export function eliminarWelcome(grupo, tipo) { prep('DELETE FROM welcome WHERE grupo = ? AND tipo = ?').run(grupo, tipo) }
 
 // Ajustes
-export function obtenerAjuste(clave) { return prep('SELECT valor FROM ajustes WHERE clave = ?').get(clave)?.valor ?? null }
-export function guardarAjuste(clave, valor) { prep('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').run(clave, valor) }
+export function obtenerAjuste(clave) {
+  return leerCacheado(`ajuste\u0000${clave}`, () => prep('SELECT valor FROM ajustes WHERE clave = ?').get(clave)?.valor ?? null)
+}
+export function guardarAjuste(clave, valor) {
+  prep('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').run(clave, valor)
+  olvidarLectura(`ajuste\u0000${clave}`)
+}
 
 // Matrimonio
 export function casarse(jid, pareja) { prep('INSERT INTO matrimonios (jid, pareja) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET pareja = excluded.pareja, fecha = datetime(\'now\',\'localtime\')').run(jid, pareja); prep("INSERT INTO historial_matrimonio (jid, pareja, tipo) VALUES (?, ?, 'boda')").run(jid, pareja); return true }
@@ -550,18 +586,36 @@ export function configurarLimiteAdvertencias(grupo, limite) { const n = Math.max
 export function borrarAdvertencias(grupo, jid) { return prep('DELETE FROM advertencias WHERE grupo = ? AND jid = ?').run(grupo, jid).changes }
 
 // Palabras prohibidas
-export function agregarPalabraProhibida(chat, palabra) { const p = String(palabra || '').trim().toLowerCase(); if (!p) return false; try { prep('INSERT INTO palabras_prohibidas (chat, palabra) VALUES (?, ?)').run(chat, p); return true } catch { return false } }
-export function quitarPalabraProhibida(chat, palabra) { const p = String(palabra || '').trim().toLowerCase(); if (!p) return 0; return prep('DELETE FROM palabras_prohibidas WHERE chat = ? AND palabra = ?').run(chat, p).changes }
+
+/**
+ * Expresión regular de una palabra prohibida, compilada una sola vez.
+ *
+ * Antes se armaba un `new RegExp` por palabra y por mensaje: con veinte
+ * palabras en un grupo son veinte compilaciones en cada mensaje de texto.
+ * El borde pide que no haya letra ni número al lado, así «ok» no matchea
+ * dentro de «look».
+ */
+const regexPalabras = new Map()
+function regexDePalabra(palabra) {
+  let re = regexPalabras.get(palabra)
+  if (re) return re
+  const esc = palabra.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  re = new RegExp(`(^|[^\\p{L}\\p{N}])${esc}([^\\p{L}\\p{N}]|$)`, 'iu')
+  if (regexPalabras.size >= 1000) regexPalabras.clear()
+  regexPalabras.set(palabra, re)
+  return re
+}
+
+export function agregarPalabraProhibida(chat, palabra) { const p = String(palabra || '').trim().toLowerCase(); if (!p) return false; try { prep('INSERT INTO palabras_prohibidas (chat, palabra) VALUES (?, ?)').run(chat, p); olvidarLectura(`palabras\u0000${chat}`); return true } catch { return false } }
+export function quitarPalabraProhibida(chat, palabra) { const p = String(palabra || '').trim().toLowerCase(); if (!p) return 0; const n = prep('DELETE FROM palabras_prohibidas WHERE chat = ? AND palabra = ?').run(chat, p).changes; olvidarLectura(`palabras\u0000${chat}`); return n }
 export function listarPalabrasProhibidas(chat) { return prep('SELECT palabra FROM palabras_prohibidas WHERE chat = ? ORDER BY palabra ASC').all(chat).map((r) => r.palabra) }
-export function limpiarPalabrasProhibidas(chat) { return prep('DELETE FROM palabras_prohibidas WHERE chat = ?').run(chat).changes }
+export function limpiarPalabrasProhibidas(chat) { const n = prep('DELETE FROM palabras_prohibidas WHERE chat = ?').run(chat).changes; olvidarLectura(`palabras\u0000${chat}`); return n }
 export function palabraProhibidaEn(chat, texto) {
   if (!texto) return null
   const norm = String(texto).toLowerCase()
-  const palabras = listarPalabrasProhibidas(chat)
+  const palabras = leerCacheado(`palabras\u0000${chat}`, () => listarPalabrasProhibidas(chat))
   for (const p of palabras) {
-    const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const re = new RegExp(`(^|[^\\p{L}\\p{N}])${esc}([^\\p{L}\\p{N}]|$)`, 'iu')
-    if (re.test(norm)) return p
+    if (regexDePalabra(p).test(norm)) return p
   }
   return null
 }
@@ -569,9 +623,9 @@ export function palabraProhibidaEn(chat, texto) {
 // Recarga
 
 // Anti-eliminar mensajes
-export function setAntiDelete(chat, activo) { prep('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').run('anti_delete:' + chat, activo ? '1' : '0'); return Boolean(activo) }
-export function getAntiDelete(chat) { const v = prep('SELECT valor FROM ajustes WHERE clave = ?').get('anti_delete:' + chat)?.valor; return String(v) === '1' }
-export function limpiarAntiDelete(chat) { prep('DELETE FROM ajustes WHERE clave = ?').run('anti_delete:' + chat) }
+export function setAntiDelete(chat, activo) { prep('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').run('anti_delete:' + chat, activo ? '1' : '0'); olvidarLectura(`ajuste\u0000anti_delete:${chat}`); return Boolean(activo) }
+export function getAntiDelete(chat) { const v = obtenerAjuste('anti_delete:' + chat); return String(v) === '1' }
+export function limpiarAntiDelete(chat) { prep('DELETE FROM ajustes WHERE clave = ?').run('anti_delete:' + chat); olvidarLectura(`ajuste\u0000anti_delete:${chat}`) }
 
 // Gacha personajes
 export function listarPersonajesGacha() { return prep('SELECT * FROM gacha_personajes').all() }
@@ -663,7 +717,7 @@ export function advertenciasPorGrupo(grupo) {
 // Bot primario del grupo
 export function primarioDe(grupo) { return obtenerAjuste(`primario:${grupo}`) }
 export function configurarPrimario(grupo, jid) { guardarAjuste(`primario:${grupo}`, String(jid || '')); return jid }
-export function quitarPrimario(grupo) { prep('DELETE FROM ajustes WHERE clave = ?').run(`primario:${grupo}`) }
+export function quitarPrimario(grupo) { prep('DELETE FROM ajustes WHERE clave = ?').run(`primario:${grupo}`); olvidarLectura(`ajuste\u0000primario:${grupo}`) }
 
 // Config gacha
 export function obtenerConfigGacha(chat) { let row = prep('SELECT * FROM gacha_config WHERE grupo = ?').get(chat); if (!row) { prep('INSERT INTO gacha_config (grupo) VALUES (?)').run(chat); row = prep('SELECT * FROM gacha_config WHERE grupo = ?').get(chat) }; return row }

@@ -323,6 +323,70 @@ try {
   } else {
     ok(`esquema creado (${datos.tablas} tablas) en carpeta temporal`)
   }
+
+  // Ajustes de rendimiento: sin fsync por mensaje y con statements compilados
+  const scriptPragmas = path.join(tmp, 'db-pragmas.mjs')
+  fs.writeFileSync(
+    scriptPragmas,
+    `import { db, prep, olvidarStatements } from ${JSON.stringify(urlDb)}\n` +
+      `const sync = db.prepare('PRAGMA synchronous').get().synchronous\n` +
+      `const espera = db.prepare('PRAGMA busy_timeout').get().timeout\n` +
+      `const a = prep('SELECT 1 AS n')\n` +
+      `const b = prep('SELECT 1 AS n')\n` +
+      `olvidarStatements()\n` +
+      `const c = prep('SELECT 1 AS n')\n` +
+      `console.log(JSON.stringify({ sync, espera, mismo: a === b, otro: c !== a }))\n` +
+      `db.close()\n`
+  )
+  const rp = spawnSync(process.execPath, [scriptPragmas], { cwd: tmp, encoding: 'utf8' })
+  let pragmas = null
+  try { pragmas = JSON.parse((rp.stdout || '').trim().split('\n').pop()) } catch { /* salida invalida */ }
+
+  if (pragmas && pragmas.sync === 1) {
+    ok('la base abre en WAL con synchronous=NORMAL (sin fsync por mensaje)')
+  } else {
+    mal('la base sigue con fsync por commit', String(pragmas?.sync))
+  }
+
+  if (pragmas && pragmas.espera >= 1000) {
+    ok(`la base espera el lock ${pragmas.espera} ms en vez de abortar`)
+  } else {
+    mal('busy_timeout quedo en cero', String(pragmas?.espera))
+  }
+
+  if (pragmas && pragmas.mismo && pragmas.otro) {
+    ok('prep() reutiliza el statement compilado y lo suelta al olvidar')
+  } else {
+    mal('prep() no reutiliza statements', JSON.stringify(pragmas))
+  }
+
+  // El cache de lecturas no puede servir datos viejos del mismo proceso
+  const scriptCache = path.join(tmp, 'db-cache.mjs')
+  fs.writeFileSync(
+    scriptCache,
+    `import { db, modoChat, configurarModo, obtenerAjuste, guardarAjuste, obtenerAfk, marcarAfk, quitarAfk } from ${JSON.stringify(urlDb)}\n` +
+      `const r = {}\n` +
+      `configurarModo('c1','autoread',false); r.modoOff = modoChat('c1','autoread') === false\n` +
+      `configurarModo('c1','autoread',true); r.modoOn = modoChat('c1','autoread') === true\n` +
+      `r.modoOtroChat = modoChat('c2','onlyadmin') === false\n` +
+      `guardarAjuste('x','1'); r.ajuste1 = obtenerAjuste('x') === '1'\n` +
+      `guardarAjuste('x','2'); r.ajuste2 = obtenerAjuste('x') === '2'\n` +
+      `r.afkVacio = obtenerAfk('u1') === null\n` +
+      `marcarAfk('u1','comiendo','c1'); r.afkPuesto = obtenerAfk('u1')?.motivo === 'comiendo'\n` +
+      `quitarAfk('u1'); r.afkQuitado = obtenerAfk('u1') === null\n` +
+      `console.log(JSON.stringify(r))\n` +
+      `db.close()\n`
+  )
+  const rc = spawnSync(process.execPath, [scriptCache], { cwd: tmp, encoding: 'utf8' })
+  let cache = null
+  try { cache = JSON.parse((rc.stdout || '').trim().split('\n').pop()) } catch { /* salida invalida */ }
+
+  const todoCache = cache && Object.values(cache).every(Boolean)
+  if (todoCache) {
+    ok('el cache de modos, ajustes y afk se invalida al escribir')
+  } else {
+    mal('el cache de lecturas sirve datos viejos', JSON.stringify(cache))
+  }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true })
 }
