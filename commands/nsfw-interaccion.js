@@ -60,11 +60,14 @@ const FUENTES_ANIMADAS = ['gelbooru.com', 'e621.net', 'danbooru.donmai.us', 'tbi
 const MIN_VIDEO = 100 * 1024
 
 /**
- * Paginas que se piden para un tag de accion. Con la pagina al azar de /r34
- * (20) muchas tiradas caian en un bloque sin posts del tag; para interaccion
- * se muestrea cerca del principio, que siempre tiene material.
+ * Paginas que se piden para un tag de accion.
+ *
+ * `buscarNSFW` elige al azar dentro de esta ventana, dos paginas por fuente.
+ * Con 3 el mismo bloque salia una y otra vez; con 8 el /fuck de hoy no se
+ * parece al de ayer y la ventana sigue cerca del principio, que es donde hay
+ * material.
  */
-const PAGINAS_INTERACCION = 3
+const PAGINAS_INTERACCION = 8
 
 /** Tags reales del post (separados por espacio o por coma, segun el booru) */
 function tagsDelPost(post) {
@@ -107,7 +110,7 @@ export async function mediaDeTag(def) {
     )
 
   const intentar = async (lista, maxBytes) => {
-    for (const post of barajar(lista).slice(0, 4)) {
+    for (const post of barajar(lista).slice(0, 8)) {
       const clave = `${post.fuente}:${post.id}`
       if (vistos.has(clave)) continue
       vistos.add(clave)

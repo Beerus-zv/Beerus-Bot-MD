@@ -98,6 +98,7 @@ Por dentro hay tres piezas: un enrutador de mensajes, un registro de comandos y 
 - **Advertencias** con límite configurable y acciones automáticas.
 - **Bienvenidas y despedidas** configurables con imagen.
 - **Modos por chat**: `/bot`, `/economia`, `/gacha`, `/onlyadmin`, `/autoread`, `/autoreact`, `/nsfw`. Cada uno se prende y apaga sin reiniciar.
+- **Interacciones** (`/kiss`, `/hug`, `/slap`, `/pat` y sus primos): un GIF animado con la frase de pie y las menciones adentro, en un solo mensaje. Los GIF salen de cuatro proveedores sin clave —nekos.best, otakugifs.xyz, purrbot.site y kawaii.red— y cada tirada baraja el orden, así que el mismo comando no repite siempre el mismo GIF. Si un proveedor está caído o frenado por límite de tasa, se pasa al siguiente en vez de insistir con el mismo. Las acciones NSFW usan el mismo criterio de variedad: miran 8 páginas por tag, prueban 8 candidatos por tirada y cada acción lleva tres o más tags, para que un booru que no conoce el primero igual devuelva algo del tema.
 
 ### Descargas y multimedia
 

@@ -536,6 +536,45 @@ seccion('Interacciones')
     mal('la interaccion sigue partida en frase + GIF, o el GIF va sin menciones')
   }
 
+  // Variedad de GIF: cuatro proveedores sin clave, elegidos al azar por tirada.
+  // Antes era uno solo (nekos.best) y siempre caian los mismos cuatro GIF.
+  const variada = await import('./lib/interacciones.js')
+  const fuentes = (clave) => new Set(variada.fuentesDe(clave).map((f) => f.fuente))
+
+  const proveedores = ['nekos', 'otaku', 'purrbot', 'kawaii']
+  const registrados =
+    typeof variada.fuentesDe === 'function' &&
+    proveedores.every((p) => new RegExp(`\\b${p}:\\s*\\{`).test(lib))
+  if (registrados) {
+    ok('los GIF salen de cuatro proveedores sin clave (nekos, otakugifs, purrbot, kawaii)')
+  } else {
+    mal('falta alguno de los cuatro proveedores de GIF')
+  }
+
+  if (fuentes('hug').size >= 3) {
+    ok(`una accion popular (hug) tiene ${fuentes('hug').size} fuentes de GIF`)
+  } else {
+    mal('hug no cae a los respaldos', [...fuentes('hug')].join(', '))
+  }
+
+  if (fuentes('bonk').size >= 1 && fuentes('bonk').has('nekos')) {
+    ok('una accion sin respaldo (bonk) igual tiene su fuente')
+  } else {
+    mal('bonk se quedo sin fuente de GIF', [...fuentes('bonk')].join(', '))
+  }
+
+  // Cada proveedor se prueba una sola vez: antes se insistia dos veces con el
+  // mismo y, si estaba frenado por limite de tasa, la interaccion fallaba.
+  const fuenteTraer = lib.slice(lib.indexOf('export async function traerGif'))
+  const recorreFuentes =
+    /for\s*\(\s*const\s+fuente\s+of\s+(fuentes|fuentesDe\()/.test(fuenteTraer) ||
+    /for\s*\(\s*const\s+fuente\s+of\s+fuentesDe\(/.test(fuenteTraer)
+  if (recorreFuentes && !/reintentos/.test(fuenteTraer)) {
+    ok('traerGif recorre cada fuente una vez y no reintenta la misma')
+  } else {
+    mal('traerGif no recorre las fuentes en cadena', recorreFuentes ? 'sigue reintentando' : 'no itera fuentes')
+  }
+
   const nsfwCmd = leer('commands/nsfw-interaccion.js')
   const nsfwSingle = /caption:\s*frase,[\s\S]{0,120}?mentions,/.test(nsfwCmd)
   const nsfwAnimadas =
@@ -551,6 +590,30 @@ seccion('Interacciones')
     ok('las acciones NSFW buscan el tag animado en los boorus que sirven GIF y exigen que el tag coincida')
   } else {
     mal('las acciones NSFW no buscan el tag animado o no verifican el tag del post')
+  }
+
+  // Mas variedad NSFW: ventana de paginas mas ancha y mas candidatos por tirada
+  const ventana = nsfwCmd.match(/const PAGINAS_INTERACCION = (\d+)/)
+  if (ventana && Number(ventana[1]) >= 8) {
+    ok(`las acciones NSFW miran ${ventana[1]} paginas por tag, no siempre el mismo bloque`)
+  } else {
+    mal('la ventana de paginas NSFW es angosta', ventana?.[1] ?? 'no encontrada')
+  }
+
+  if (/barajar\(lista\)\.slice\(0,\s*8\)/.test(nsfwCmd)) {
+    ok('las acciones NSFW prueban 8 candidatos por tirada')
+  } else {
+    mal('las acciones NSFW prueban pocos candidatos por tirada')
+  }
+
+  // Cada accion lleva al menos tres tags, para que un booru sin el primero igual sirva
+  const acciones = await import('./lib/nsfw-acciones.js')
+  const catalogo = acciones.ACCIONES_NSFW
+  const flojas = catalogo.filter((a) => (a.tags?.length ?? 0) < 3).map((a) => a.clave)
+  if (catalogo.length >= 20 && flojas.length === 0) {
+    ok(`las ${catalogo.length} acciones NSFW llevan tres o mas tags cada una`)
+  } else {
+    mal('alguna accion NSFW tiene menos de tres tags', flojas.join(', ') || `solo ${catalogo.length} acciones`)
   }
 }
 
