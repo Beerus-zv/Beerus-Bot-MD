@@ -7,6 +7,46 @@ fs.mkdirSync(path.dirname(DB_PATH), { recursive: true })
 
 export const db = new DatabaseSync(DB_PATH)
 
+// WAL es el modo por defecto del archivo, pero `synchronous` viene en FULL, que
+// es un fsync por cada commit. Medido en esta base: 3.45 ms por commit en FULL
+// contra 0.016 ms en NORMAL — 215 veces más. Con WAL, NORMAL sigue siendo
+// seguro: en el peor caso (corte de luz del sistema operativo) se pierden los
+// últimos commits, no se corrompe la base. El conteo de mensajes escribe una
+// vez por mensaje de grupo, así que esta diferencia se paga en cada mensaje.
+db.exec('PRAGMA journal_mode = WAL')
+db.exec('PRAGMA synchronous = NORMAL')
+// Sin busy_timeout un lock momentáneo de otro proceso aborta la consulta en vez
+// de esperar unos milisegundos.
+db.exec('PRAGMA busy_timeout = 5000')
+
+/**
+ * Statements ya compilados, por SQL.
+ *
+ * `prep()` compila el SQL en cada llamada. Medido: 10.1 µs con prepare
+ * contra 6.0 µs reutilizando el statement, y el camino de un mensaje de grupo
+ * hace unas diez consultas, así que recompilar cuesta ~40% de cada una.
+ *
+ * El tope es por las pocas consultas que arman SQL dinámico (columnas de un
+ * UPDATE, listas de marcas de un IN): si el cache crece más allá, se vacía
+ * entero en vez de retener SQL que no se va a repetir.
+ */
+const MAX_STATEMENTS = 400
+const statements = new Map()
+
+export function prep(sql) {
+  const guardado = statements.get(sql)
+  if (guardado) return guardado
+  const nuevo = db.prepare(sql)
+  if (statements.size >= MAX_STATEMENTS) statements.clear()
+  statements.set(sql, nuevo)
+  return nuevo
+}
+
+/** Suelta los statements compilados (tests, o después de un schema nuevo) */
+export function olvidarStatements() {
+  statements.clear()
+}
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, creado_en TEXT NOT NULL DEFAULT (datetime('now','localtime')));
   CREATE TABLE IF NOT EXISTS usuarios (jid TEXT PRIMARY KEY, nombre TEXT, creado_en TEXT NOT NULL DEFAULT (datetime('now','localtime')), ult_visto TEXT, genero TEXT, descripcion TEXT);
@@ -146,12 +186,12 @@ try {
 export const XP_POR_NIVEL = 250
 
 export function sembrarCatalogoAnime() {
-  const existentes = new Set(db.prepare('SELECT nombre FROM gacha_personajes').all().map((r) => r.nombre))
+  const existentes = new Set(prep('SELECT nombre FROM gacha_personajes').all().map((r) => r.nombre))
   let sembrados = 0
   for (const p of CATALOGO_ANIME) {
     if (existentes.has(p.nombre)) continue
     const valor = RAREZAS[p.rareza]?.valor ?? 15
-    db.prepare('INSERT INTO gacha_personajes (nombre, anime, rareza, valor) VALUES (?,?,?,?)').run(p.nombre, p.anime, p.rareza, valor)
+    prep('INSERT INTO gacha_personajes (nombre, anime, rareza, valor) VALUES (?,?,?,?)').run(p.nombre, p.anime, p.rareza, valor)
     sembrados++
   }
   return sembrados
@@ -166,8 +206,8 @@ function segundosDesde(fecha) {
 
 // Economia
 export function obtenerEconomia(jid) {
-  let row = db.prepare('SELECT * FROM economia WHERE jid = ?').get(jid)
-  if (!row) { db.prepare('INSERT INTO economia (jid) VALUES (?)').run(jid); row = db.prepare('SELECT * FROM economia WHERE jid = ?').get(jid) }
+  let row = prep('SELECT * FROM economia WHERE jid = ?').get(jid)
+  if (!row) { prep('INSERT INTO economia (jid) VALUES (?)').run(jid); row = prep('SELECT * FROM economia WHERE jid = ?').get(jid) }
   if (!row) row = { jid, monedas: 100, nivel: 1, experiencia: 0, racha: 0 }
   return row
 }
@@ -177,15 +217,15 @@ export function sumarMonedas(jid, monto, tipo = '', motivo = '') {
   // Beneficio de donantes: gana x2 o x3 (salvo retiros del banco, que son
   // transferencias, no ganancias)
   const creditado = base > 0 && tipo !== 'banco' ? base * multiplicadorDonor(jid) : base
-  db.prepare('UPDATE economia SET monedas = monedas + ? WHERE jid = ?').run(creditado, jid)
-  try { db.prepare('INSERT INTO economia_log (jid, tipo, monto, motivo) VALUES (?,?,?,?)').run(jid, tipo, creditado, motivo) } catch {}
+  prep('UPDATE economia SET monedas = monedas + ? WHERE jid = ?').run(creditado, jid)
+  try { prep('INSERT INTO economia_log (jid, tipo, monto, motivo) VALUES (?,?,?,?)').run(jid, tipo, creditado, motivo) } catch {}
   return creditado
 }
 export function restarMonedas(jid, monto, tipo = '', motivo = '') {
   const eco = obtenerEconomia(jid)
   if (eco.monedas < monto) return false
-  db.prepare('UPDATE economia SET monedas = monedas - ? WHERE jid = ?').run(monto, jid)
-  try { db.prepare('INSERT INTO economia_log (jid, tipo, monto, motivo) VALUES (?,?,?,?)').run(jid, tipo, -monto, motivo) } catch {}
+  prep('UPDATE economia SET monedas = monedas - ? WHERE jid = ?').run(monto, jid)
+  try { prep('INSERT INTO economia_log (jid, tipo, monto, motivo) VALUES (?,?,?,?)').run(jid, tipo, -monto, motivo) } catch {}
   return true
 }
 export function anadirExperiencia(jid, xp) {
@@ -193,18 +233,18 @@ export function anadirExperiencia(jid, xp) {
   const base = Math.trunc(Number(xp) || 0)
   // Beneficio de donantes: la experiencia tambien se gana x2 o x3
   xp = base * multiplicadorDonor(jid)
-  db.prepare('UPDATE economia SET experiencia = experiencia + ? WHERE jid = ?').run(xp, jid)
+  prep('UPDATE economia SET experiencia = experiencia + ? WHERE jid = ?').run(xp, jid)
   const eco = obtenerEconomia(jid)
   const nivel = Math.floor(eco.experiencia / XP_POR_NIVEL) + 1
-  if (nivel !== eco.nivel) db.prepare('UPDATE economia SET nivel = ? WHERE jid = ?').run(nivel, jid)
+  if (nivel !== eco.nivel) prep('UPDATE economia SET nivel = ? WHERE jid = ?').run(nivel, jid)
   return nivel
 }
 export function nivelDesdeExperiencia(xp) { return Math.floor((xp || 0) / XP_POR_NIVEL) + 1 }
 export function topExperiencia(limite = 10, pagina = 1) {
   const p = Math.max(1, Math.trunc(Number(pagina) || 1))
-  return db.prepare('SELECT jid, monedas, nivel, experiencia FROM economia ORDER BY experiencia DESC, monedas DESC LIMIT ? OFFSET ?').all(limite, (p - 1) * limite)
+  return prep('SELECT jid, monedas, nivel, experiencia FROM economia ORDER BY experiencia DESC, monedas DESC LIMIT ? OFFSET ?').all(limite, (p - 1) * limite)
 }
-export function totalRanking() { return Number(db.prepare('SELECT COUNT(*) AS n FROM economia').get()?.n ?? 0) }
+export function totalRanking() { return Number(prep('SELECT COUNT(*) AS n FROM economia').get()?.n ?? 0) }
 
 // ───────────── Donantes ─────────────
 // Beneficios por donar: 1 USD = x2 (xp y oro), 2 USD = x3 (xp y oro).
@@ -212,7 +252,7 @@ export function totalRanking() { return Number(db.prepare('SELECT COUNT(*) AS n 
 try { db.exec('CREATE TABLE IF NOT EXISTS donores (jid TEXT PRIMARY KEY, nivel INTEGER NOT NULL DEFAULT 1, donado REAL NOT NULL DEFAULT 0, registrado_en TEXT NOT NULL DEFAULT (datetime(\'now\',\'localtime\')))') } catch {}
 /** Nivel del donante del jid: 0 no donante · 1 = x2 · 2 = x3 */
 export function nivelDonor(jid) {
-  return Number(db.prepare('SELECT nivel FROM donores WHERE jid = ?').get(jid)?.nivel ?? 0)
+  return Number(prep('SELECT nivel FROM donores WHERE jid = ?').get(jid)?.nivel ?? 0)
 }
 /** Digitos de un jid sin decoraciones (sufijo de dispositivo incluido) */
 function digitos(jid) {
@@ -220,11 +260,11 @@ function digitos(jid) {
 }
 /** Nivel del donante, con tolerancia a variantes de JID (LID y sufijo de dispositivo) */
 function nivelDonorFlexible(jid) {
-  const directo = db.prepare('SELECT nivel FROM donores WHERE jid = ?').get(jid)
+  const directo = prep('SELECT nivel FROM donores WHERE jid = ?').get(jid)
   if (directo) return Number(directo.nivel ?? 0)
   const d = digitos(jid)
   if (!d) return 0
-  for (const fila of db.prepare('SELECT jid, nivel FROM donores').all()) {
+  for (const fila of prep('SELECT jid, nivel FROM donores').all()) {
     const e = digitos(fila.jid)
     if (!e) continue
     // mismo numero pelado, o el stored es prefijo del que llega (lid + sufijo)
@@ -238,86 +278,86 @@ export function multiplicadorDonor(jid) {
   return n >= 2 ? 3 : n === 1 ? 2 : 1
 }
 export function registrarDonor(jid, nivel, donado = 0) {
-  db.prepare(`
+  prep(`
     INSERT INTO donores (jid, nivel, donado) VALUES (?, ?, ?)
     ON CONFLICT(jid) DO UPDATE SET nivel = excluded.nivel, donado = donores.donado + excluded.donado
   `).run(jid, nivel, donado)
   return true
 }
 export function quitarDonor(jid) {
-  return db.prepare('DELETE FROM donores WHERE jid = ?').run(jid).changes > 0
+  return prep('DELETE FROM donores WHERE jid = ?').run(jid).changes > 0
 }
 export function listarDonores() {
-  return db.prepare('SELECT d.*, u.nombre FROM donores d LEFT JOIN usuarios u ON u.jid = d.jid ORDER BY d.nivel DESC, d.donado DESC').all()
+  return prep('SELECT d.*, u.nombre FROM donores d LEFT JOIN usuarios u ON u.jid = d.jid ORDER BY d.nivel DESC, d.donado DESC').all()
 }
 
 // Usuarios
-export function obtenerUsuario(jid) { return db.prepare('SELECT * FROM usuarios WHERE jid = ?').get(jid) ?? null }
+export function obtenerUsuario(jid) { return prep('SELECT * FROM usuarios WHERE jid = ?').get(jid) ?? null }
 export function registrarUsuario(jid, nombre = null) {
-  db.prepare('INSERT INTO usuarios (jid, nombre) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET nombre = COALESCE(excluded.nombre, nombre), ult_visto = datetime(\'now\',\'localtime\')').run(jid, nombre)
+  prep('INSERT INTO usuarios (jid, nombre) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET nombre = COALESCE(excluded.nombre, nombre), ult_visto = datetime(\'now\',\'localtime\')').run(jid, nombre)
   return obtenerUsuario(jid)
 }
-export function totalUsuarios() { return Number(db.prepare('SELECT COUNT(*) AS n FROM usuarios').get()?.n ?? 0) }
+export function totalUsuarios() { return Number(prep('SELECT COUNT(*) AS n FROM usuarios').get()?.n ?? 0) }
 export function configurarPerfil(jid, campo, valor) {
   if (campo !== 'genero' && campo !== 'descripcion' && campo !== 'pasatiempo') return false
   if (!obtenerUsuario(jid)) registrarUsuario(jid)
-  if (campo === 'genero') db.prepare('UPDATE usuarios SET genero = ? WHERE jid = ?').run(valor, jid)
-  if (campo === 'descripcion') db.prepare('UPDATE usuarios SET descripcion = ? WHERE jid = ?').run(valor, jid)
-  if (campo === 'pasatiempo') db.prepare('UPDATE usuarios SET pasatiempo = ? WHERE jid = ?').run(valor, jid)
+  if (campo === 'genero') prep('UPDATE usuarios SET genero = ? WHERE jid = ?').run(valor, jid)
+  if (campo === 'descripcion') prep('UPDATE usuarios SET descripcion = ? WHERE jid = ?').run(valor, jid)
+  if (campo === 'pasatiempo') prep('UPDATE usuarios SET pasatiempo = ? WHERE jid = ?').run(valor, jid)
   return obtenerUsuario(jid)
 }
 export function quitarGenero(jid) {
   const u = obtenerUsuario(jid)
   if (!u?.genero) return false
-  db.prepare('UPDATE usuarios SET genero = NULL WHERE jid = ?').run(jid)
+  prep('UPDATE usuarios SET genero = NULL WHERE jid = ?').run(jid)
   return true
 }
 export function quitarDescripcion(jid) {
   const u = obtenerUsuario(jid)
   if (!u?.descripcion) return false
-  db.prepare('UPDATE usuarios SET descripcion = NULL WHERE jid = ?').run(jid)
+  prep('UPDATE usuarios SET descripcion = NULL WHERE jid = ?').run(jid)
   return true
 }
 export function quitarPasatiempo(jid) {
   const u = obtenerUsuario(jid)
   if (!u?.pasatiempo) return false
-  db.prepare('UPDATE usuarios SET pasatiempo = NULL WHERE jid = ?').run(jid)
+  prep('UPDATE usuarios SET pasatiempo = NULL WHERE jid = ?').run(jid)
   return true
 }
 
 // Notas
-export function crearNota(jid, texto) { const r = db.prepare('INSERT INTO notas (jid, texto) VALUES (?, ?)').run(jid, texto); return Number(r.lastInsertRowid) }
-export function listarNotas(jid) { return db.prepare('SELECT * FROM notas WHERE jid = ? ORDER BY id DESC').all(jid) }
-export function eliminarNota(jid, id) { return db.prepare('DELETE FROM notas WHERE jid = ? AND id = ?').run(jid, id).changes }
-export function totalNotas() { return Number(db.prepare('SELECT COUNT(*) AS n FROM notas').get()?.n ?? 0) }
+export function crearNota(jid, texto) { const r = prep('INSERT INTO notas (jid, texto) VALUES (?, ?)').run(jid, texto); return Number(r.lastInsertRowid) }
+export function listarNotas(jid) { return prep('SELECT * FROM notas WHERE jid = ? ORDER BY id DESC').all(jid) }
+export function eliminarNota(jid, id) { return prep('DELETE FROM notas WHERE jid = ? AND id = ?').run(jid, id).changes }
+export function totalNotas() { return Number(prep('SELECT COUNT(*) AS n FROM notas').get()?.n ?? 0) }
 
 // Daily
-export function reclamarDiario(jid, racha) { db.prepare('UPDATE economia SET ultimo_diario = datetime(\'now\',\'localtime\'), racha = ? WHERE jid = ?').run(racha, jid) }
+export function reclamarDiario(jid, racha) { prep('UPDATE economia SET ultimo_diario = datetime(\'now\',\'localtime\'), racha = ? WHERE jid = ?').run(racha, jid) }
 
 // Recarga
-export function marcarUso(jid, comando) { db.prepare('INSERT INTO recarga (jid, comando, ultimo) VALUES (?,?,datetime(\'now\',\'localtime\')) ON CONFLICT(jid, comando) DO UPDATE SET ultimo = excluded.ultimo').run(jid, comando) }
-export function ultimoUso(jid, comando) { return db.prepare('SELECT ultimo FROM recarga WHERE jid = ? AND comando = ?').get(jid, comando)?.ultimo ?? null }
-export function liberarUso(jid, comando) { db.prepare('DELETE FROM recarga WHERE jid = ? AND comando = ?').run(jid, comando) }
+export function marcarUso(jid, comando) { prep('INSERT INTO recarga (jid, comando, ultimo) VALUES (?,?,datetime(\'now\',\'localtime\')) ON CONFLICT(jid, comando) DO UPDATE SET ultimo = excluded.ultimo').run(jid, comando) }
+export function ultimoUso(jid, comando) { return prep('SELECT ultimo FROM recarga WHERE jid = ? AND comando = ?').get(jid, comando)?.ultimo ?? null }
+export function liberarUso(jid, comando) { prep('DELETE FROM recarga WHERE jid = ? AND comando = ?').run(jid, comando) }
 
 // Última waifu random del chat (para .c)
-export function guardarUltimaWaifu(chat, personaje) { db.prepare('INSERT INTO ultima_waifu (chat, personaje_id, nombre) VALUES (?,?,?) ON CONFLICT(chat) DO UPDATE SET personaje_id = excluded.personaje_id, nombre = excluded.nombre, enviado = datetime(\'now\',\'localtime\')').run(chat, personaje.id, personaje.nombre) }
-export function obtenerUltimaWaifu(chat) { return db.prepare('SELECT personaje_id, nombre, enviado FROM ultima_waifu WHERE chat = ?').get(chat) ?? null }
+export function guardarUltimaWaifu(chat, personaje) { prep('INSERT INTO ultima_waifu (chat, personaje_id, nombre) VALUES (?,?,?) ON CONFLICT(chat) DO UPDATE SET personaje_id = excluded.personaje_id, nombre = excluded.nombre, enviado = datetime(\'now\',\'localtime\')').run(chat, personaje.id, personaje.nombre) }
+export function obtenerUltimaWaifu(chat) { return prep('SELECT personaje_id, nombre, enviado FROM ultima_waifu WHERE chat = ?').get(chat) ?? null }
 
 // Banco
 export function obtenerBanco(jid) {
-  let row = db.prepare('SELECT * FROM economia_banco WHERE jid = ?').get(jid)
-  if (!row) { db.prepare('INSERT INTO economia_banco (jid) VALUES (?)').run(jid); row = db.prepare('SELECT * FROM economia_banco WHERE jid = ?').get(jid) }
+  let row = prep('SELECT * FROM economia_banco WHERE jid = ?').get(jid)
+  if (!row) { prep('INSERT INTO economia_banco (jid) VALUES (?)').run(jid); row = prep('SELECT * FROM economia_banco WHERE jid = ?').get(jid) }
   return row
 }
 export function depositarMonedas(jid, monto) {
   obtenerBanco(jid)
-  db.prepare('UPDATE economia_banco SET depositado = depositado + ? WHERE jid = ?').run(monto, jid)
+  prep('UPDATE economia_banco SET depositado = depositado + ? WHERE jid = ?').run(monto, jid)
   return true
 }
 export function retirarMonedas(jid, monto) {
   const b = obtenerBanco(jid)
   if (b.depositado < monto) return 0
-  db.prepare('UPDATE economia_banco SET depositado = depositado - ? WHERE jid = ?').run(monto, jid)
+  prep('UPDATE economia_banco SET depositado = depositado - ? WHERE jid = ?').run(monto, jid)
   return monto
 }
 
@@ -350,15 +390,15 @@ export function pagarConBanco(jid, monto, tipo = '', motivo = '') {
   const deMano = total - delBanco
 
   if (deMano > 0) {
-    db.prepare('UPDATE economia SET monedas = monedas - ? WHERE jid = ?').run(deMano, jid)
+    prep('UPDATE economia SET monedas = monedas - ? WHERE jid = ?').run(deMano, jid)
   }
   if (delBanco > 0) {
-    db.prepare('UPDATE economia_banco SET depositado = depositado - ? WHERE jid = ?').run(delBanco, jid)
+    prep('UPDATE economia_banco SET depositado = depositado - ? WHERE jid = ?').run(delBanco, jid)
   }
 
   try {
     const nota = delBanco > 0 ? `${motivo} (${delBanco} del banco)` : motivo
-    db.prepare('INSERT INTO economia_log (jid, tipo, monto, motivo) VALUES (?,?,?,?)')
+    prep('INSERT INTO economia_log (jid, tipo, monto, motivo) VALUES (?,?,?,?)')
       .run(jid, tipo || 'pago', -total, nota)
   } catch {}
 
@@ -368,47 +408,47 @@ export function pagarConBanco(jid, monto, tipo = '', motivo = '') {
 // Modos
 const MODO_DEFAULT = { bot: 1, economia: 1, gacha: 1, onlyadmin: 0, autoreact: 0, autoread: 1, rpg: 1, juegos: 1, antistatus: 0, anticall: 0 }
 export function modoChat(chat, modo) {
-  const fila = db.prepare('SELECT activo FROM modos_chat WHERE chat = ? AND modo = ?').get(chat, modo)
+  const fila = prep('SELECT activo FROM modos_chat WHERE chat = ? AND modo = ?').get(chat, modo)
   if (fila) return Boolean(fila.activo)
   return Boolean(MODO_DEFAULT[modo] ?? 0)
 }
 export function configurarModo(chat, modo, activo) {
-  db.prepare('INSERT INTO modos_chat (chat, modo, activo) VALUES (?, ?, ?) ON CONFLICT(chat, modo) DO UPDATE SET activo = excluded.activo').run(chat, modo, activo ? 1 : 0)
+  prep('INSERT INTO modos_chat (chat, modo, activo) VALUES (?, ?, ?) ON CONFLICT(chat, modo) DO UPDATE SET activo = excluded.activo').run(chat, modo, activo ? 1 : 0)
 }
 /** true si algun chat tiene ese modo activado (para ajustes globales como antistatus) */
 export function algunModoActivo(modo) {
-  return Boolean(db.prepare('SELECT 1 FROM modos_chat WHERE modo = ? AND activo = 1 LIMIT 1').get(modo))
+  return Boolean(prep('SELECT 1 FROM modos_chat WHERE modo = ? AND activo = 1 LIMIT 1').get(modo))
 }
 
 // NSFW
 export function nsfwActivo(chat) {
-  const row = db.prepare('SELECT activo FROM nsfw WHERE chat = ?').get(chat)
+  const row = prep('SELECT activo FROM nsfw WHERE chat = ?').get(chat)
   return Boolean(row?.activo)
 }
 export function configurarNSFW(chat, activo) {
-  db.prepare('INSERT INTO nsfw (chat, activo) VALUES (?, ?) ON CONFLICT(chat) DO UPDATE SET activo = excluded.activo').run(chat, activo ? 1 : 0)
+  prep('INSERT INTO nsfw (chat, activo) VALUES (?, ?) ON CONFLICT(chat) DO UPDATE SET activo = excluded.activo').run(chat, activo ? 1 : 0)
 }
 
 // Alertas
 export function configurarAlertas(chat, activo) {
-  db.prepare('INSERT INTO alertas_estado (chat, activo) VALUES (?, ?) ON CONFLICT(chat) DO UPDATE SET activo = excluded.activo').run(chat, activo ? 1 : 0)
+  prep('INSERT INTO alertas_estado (chat, activo) VALUES (?, ?) ON CONFLICT(chat) DO UPDATE SET activo = excluded.activo').run(chat, activo ? 1 : 0)
 }
 export function alertasActivas(chat) {
-  const fila = db.prepare('SELECT activo FROM alertas_estado WHERE chat = ?').get(chat)
+  const fila = prep('SELECT activo FROM alertas_estado WHERE chat = ?').get(chat)
   return Boolean(fila?.activo)
 }
 export function crearAlerta(chat, texto) {
-  const r = db.prepare('INSERT INTO alertas (chat, texto) VALUES (?, ?)').run(chat, texto)
+  const r = prep('INSERT INTO alertas (chat, texto) VALUES (?, ?)').run(chat, texto)
   return Number(r.lastInsertRowid)
 }
 export function listarAlertas(chat) {
-  return db.prepare('SELECT * FROM alertas WHERE chat = ? AND activo = 1 ORDER BY id DESC').all(chat)
+  return prep('SELECT * FROM alertas WHERE chat = ? AND activo = 1 ORDER BY id DESC').all(chat)
 }
 export function eliminarAlerta(chat, id) {
-  return db.prepare('UPDATE alertas SET activo = 0 WHERE chat = ? AND id = ?').run(chat, Number(id)).changes
+  return prep('UPDATE alertas SET activo = 0 WHERE chat = ? AND id = ?').run(chat, Number(id)).changes
 }
 export function limpiarAlertas(chat) {
-  return db.prepare('UPDATE alertas SET activo = 0 WHERE chat = ?').run(chat).changes
+  return prep('UPDATE alertas SET activo = 0 WHERE chat = ?').run(chat).changes
 }
 // Alertas automaticas (auto-eventos: promociones / cambios de config)
 export function alertasAutoActivas(chat) {
@@ -422,7 +462,7 @@ export function configurarAlertasAuto(chat, activo) {
 
 // Antilink
 export function obtenerAntilink(chat) {
-  return db.prepare('SELECT * FROM antilink WHERE chat = ?').get(chat) ?? null
+  return prep('SELECT * FROM antilink WHERE chat = ?').get(chat) ?? null
 }
 export function dominiosPermitidos(grupo) {
   const row = obtenerAntilink(grupo)
@@ -440,30 +480,30 @@ export function configurarAntilink(jid, config = {}) {
   const accion = config.accion ?? actual.accion ?? 'kick'
   const bruto = config.whitelist ?? actual.whitelist ?? ''
   const whitelist = Array.isArray(bruto) ? bruto.join(',') : String(bruto)
-  db.prepare('INSERT INTO antilink (chat, activo, accion, whitelist) VALUES (?, ?, ?, ?) ON CONFLICT(chat) DO UPDATE SET activo = excluded.activo, accion = excluded.accion, whitelist = excluded.whitelist').run(jid, activo ? 1 : 0, String(accion), whitelist)
+  prep('INSERT INTO antilink (chat, activo, accion, whitelist) VALUES (?, ?, ?, ?) ON CONFLICT(chat) DO UPDATE SET activo = excluded.activo, accion = excluded.accion, whitelist = excluded.whitelist').run(jid, activo ? 1 : 0, String(accion), whitelist)
   return { activo: activo ? 1 : 0, accion: String(accion), whitelist }
 }
 
 // AFK
-export function marcarAfk(jid, motivo, chat) { db.prepare('INSERT INTO afk (jid, motivo, chat) VALUES (?,?,?) ON CONFLICT(jid) DO UPDATE SET motivo=excluded.motivo, chat=excluded.chat, desde=datetime(\'now\',\'localtime\')').run(jid, motivo, chat) }
-export function obtenerAfk(jid) { return db.prepare('SELECT * FROM afk WHERE jid = ?').get(jid) ?? null }
-export function quitarAfk(jid) { db.prepare('DELETE FROM afk WHERE jid = ?').run(jid) }
+export function marcarAfk(jid, motivo, chat) { prep('INSERT INTO afk (jid, motivo, chat) VALUES (?,?,?) ON CONFLICT(jid) DO UPDATE SET motivo=excluded.motivo, chat=excluded.chat, desde=datetime(\'now\',\'localtime\')').run(jid, motivo, chat) }
+export function obtenerAfk(jid) { return prep('SELECT * FROM afk WHERE jid = ?').get(jid) ?? null }
+export function quitarAfk(jid) { prep('DELETE FROM afk WHERE jid = ?').run(jid) }
 
 // Cumpleanos
-export function guardarCumpleanos(jid, fecha) { db.prepare('INSERT INTO cumpleanos (jid, fecha) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET fecha = excluded.fecha').run(jid, fecha); return fecha }
-export function obtenerCumpleanos(jid) { return db.prepare('SELECT fecha FROM cumpleanos WHERE jid = ?').get(jid)?.fecha ?? null }
-export function quitarCumpleanos(jid) { return db.prepare('DELETE FROM cumpleanos WHERE jid = ?').run(jid).changes }
-export function proximosCumpleanos(limite = 50) { return db.prepare('SELECT * FROM cumpleanos ORDER BY substr(fecha, 6, 5) ASC LIMIT ?').all(limite) }
-export function todosCumpleanos() { return db.prepare('SELECT * FROM cumpleanos ORDER BY substr(fecha, 6, 5) ASC').all() }
+export function guardarCumpleanos(jid, fecha) { prep('INSERT INTO cumpleanos (jid, fecha) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET fecha = excluded.fecha').run(jid, fecha); return fecha }
+export function obtenerCumpleanos(jid) { return prep('SELECT fecha FROM cumpleanos WHERE jid = ?').get(jid)?.fecha ?? null }
+export function quitarCumpleanos(jid) { return prep('DELETE FROM cumpleanos WHERE jid = ?').run(jid).changes }
+export function proximosCumpleanos(limite = 50) { return prep('SELECT * FROM cumpleanos ORDER BY substr(fecha, 6, 5) ASC LIMIT ?').all(limite) }
+export function todosCumpleanos() { return prep('SELECT * FROM cumpleanos ORDER BY substr(fecha, 6, 5) ASC').all() }
 
 // Mensajes por grupo
 export function contarMensaje(jid, esGrupo) { }
-export function contarMensajeUsuario(chat, usuario) { db.prepare('INSERT INTO mensajes_grupo (chat, usuario, cuenta) VALUES (?,?,1) ON CONFLICT(chat, usuario) DO UPDATE SET cuenta = cuenta + 1').run(chat, usuario) }
-export function mensajesDeUsuario(chat, usuario) { return db.prepare('SELECT cuenta FROM mensajes_grupo WHERE chat = ? AND usuario = ?').get(chat, usuario)?.cuenta ?? 0 }
-export function topMensajesGrupo(chat, limite = 10) { return db.prepare('SELECT usuario, cuenta FROM mensajes_grupo WHERE chat = ? ORDER BY cuenta DESC LIMIT ?').all(chat, limite) }
+export function contarMensajeUsuario(chat, usuario) { prep('INSERT INTO mensajes_grupo (chat, usuario, cuenta) VALUES (?,?,1) ON CONFLICT(chat, usuario) DO UPDATE SET cuenta = cuenta + 1').run(chat, usuario) }
+export function mensajesDeUsuario(chat, usuario) { return prep('SELECT cuenta FROM mensajes_grupo WHERE chat = ? AND usuario = ?').get(chat, usuario)?.cuenta ?? 0 }
+export function topMensajesGrupo(chat, limite = 10) { return prep('SELECT usuario, cuenta FROM mensajes_grupo WHERE chat = ? ORDER BY cuenta DESC LIMIT ?').all(chat, limite) }
 export function posicionMensajes(chat, usuario) {
   try {
-    const filas = db.prepare('SELECT usuario, cuenta FROM mensajes_grupo WHERE chat = ? ORDER BY cuenta DESC, usuario ASC LIMIT 1000').all(chat)
+    const filas = prep('SELECT usuario, cuenta FROM mensajes_grupo WHERE chat = ? ORDER BY cuenta DESC, usuario ASC LIMIT 1000').all(chat)
     const idx = filas.findIndex((f) => String(f.usuario) === String(usuario))
     if (idx !== -1) return idx + 1
     const activos = filas.filter((f) => Number(f.cuenta) > 0).length
@@ -474,46 +514,46 @@ export function posicionMensajes(chat, usuario) {
 }
 
 // Welcome
-export function obtenerWelcome(grupo, tipo) { return db.prepare('SELECT * FROM welcome WHERE grupo = ? AND tipo = ?').get(grupo, tipo) ?? null }
+export function obtenerWelcome(grupo, tipo) { return prep('SELECT * FROM welcome WHERE grupo = ? AND tipo = ?').get(grupo, tipo) ?? null }
 export function configurarWelcome(grupo, tipo, opts = {}) {
   const texto = (opts && typeof opts === 'object') ? (opts.texto ?? opts.text ?? '') : (opts ?? '')
   const activo = (opts && typeof opts === 'object') ? (opts.activo ?? 1) : 1
   const imagen = (opts && typeof opts === 'object') ? (opts.imagen ?? null) : null
   const audio = (opts && typeof opts === 'object') ? (opts.audio ?? null) : null
-  db.prepare('INSERT INTO welcome (grupo, tipo, texto, imagen, audio, activo) VALUES (?,?,?,?,?,?) ON CONFLICT(grupo, tipo) DO UPDATE SET texto=excluded.texto, imagen=excluded.imagen, audio=excluded.audio, activo=excluded.activo').run(grupo, tipo, texto, imagen, audio, activo ? 1 : 0)
+  prep('INSERT INTO welcome (grupo, tipo, texto, imagen, audio, activo) VALUES (?,?,?,?,?,?) ON CONFLICT(grupo, tipo) DO UPDATE SET texto=excluded.texto, imagen=excluded.imagen, audio=excluded.audio, activo=excluded.activo').run(grupo, tipo, texto, imagen, audio, activo ? 1 : 0)
   return obtenerWelcome(grupo, tipo)
 }
-export function eliminarWelcome(grupo, tipo) { db.prepare('DELETE FROM welcome WHERE grupo = ? AND tipo = ?').run(grupo, tipo) }
+export function eliminarWelcome(grupo, tipo) { prep('DELETE FROM welcome WHERE grupo = ? AND tipo = ?').run(grupo, tipo) }
 
 // Ajustes
-export function obtenerAjuste(clave) { return db.prepare('SELECT valor FROM ajustes WHERE clave = ?').get(clave)?.valor ?? null }
-export function guardarAjuste(clave, valor) { db.prepare('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').run(clave, valor) }
+export function obtenerAjuste(clave) { return prep('SELECT valor FROM ajustes WHERE clave = ?').get(clave)?.valor ?? null }
+export function guardarAjuste(clave, valor) { prep('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').run(clave, valor) }
 
 // Matrimonio
-export function casarse(jid, pareja) { db.prepare('INSERT INTO matrimonios (jid, pareja) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET pareja = excluded.pareja, fecha = datetime(\'now\',\'localtime\')').run(jid, pareja); db.prepare("INSERT INTO historial_matrimonio (jid, pareja, tipo) VALUES (?, ?, 'boda')").run(jid, pareja); return true }
-export function obtenerPareja(jid) { return db.prepare('SELECT * FROM matrimonios WHERE jid = ?').get(jid)?.pareja ?? null }
-export function divorciarse(jid) { const pareja = obtenerPareja(jid); if (!pareja) return null; db.prepare('DELETE FROM matrimonios WHERE jid = ? OR pareja = ?').run(jid, jid); db.prepare("INSERT INTO historial_matrimonio (jid, pareja, tipo) VALUES (?, ?, 'divorcio')").run(jid, pareja); return pareja }
-export function proponerMatrimonio(desde, para) { db.prepare("INSERT INTO matrimonio_pendiente (tipo, desde, para) VALUES ('boda', ?, ?)").run(desde, para); return true }
-export function proponerDivorcio(desde) { const pareja = obtenerPareja(desde); if (!pareja) return false; db.prepare("INSERT INTO matrimonio_pendiente (tipo, desde, para) VALUES ('divorcio', ?, ?)").run(desde, pareja); return true }
-export function pendienteMatrimonio(jid) { return db.prepare("SELECT * FROM matrimonio_pendiente WHERE tipo = 'boda' AND para = ?").get(jid) ?? null }
-export function pendienteDivorcio(jid) { return db.prepare("SELECT * FROM matrimonio_pendiente WHERE tipo = 'divorcio' AND para = ?").get(jid) ?? null }
-export function aceptarMatrimonio(jid) { const p = pendienteMatrimonio(jid); if (!p) return null; db.prepare("DELETE FROM matrimonio_pendiente WHERE tipo = 'boda' AND desde = ? AND para = ?").run(p.desde, jid); casarse(p.desde, jid); casarse(jid, p.desde); return p.desde }
-export function aceptarDivorcio(jid) { const p = pendienteDivorcio(jid); if (!p) return null; db.prepare("DELETE FROM matrimonio_pendiente WHERE tipo = 'divorcio' AND desde = ? AND para = ?").run(p.desde, jid); divorciarse(p.desde); return p.desde }
-export function historialMatrimonio(jid, limite = 10) { return db.prepare('SELECT * FROM historial_matrimonio WHERE jid = ? ORDER BY id DESC LIMIT ?').all(jid, limite) }
+export function casarse(jid, pareja) { prep('INSERT INTO matrimonios (jid, pareja) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET pareja = excluded.pareja, fecha = datetime(\'now\',\'localtime\')').run(jid, pareja); prep("INSERT INTO historial_matrimonio (jid, pareja, tipo) VALUES (?, ?, 'boda')").run(jid, pareja); return true }
+export function obtenerPareja(jid) { return prep('SELECT * FROM matrimonios WHERE jid = ?').get(jid)?.pareja ?? null }
+export function divorciarse(jid) { const pareja = obtenerPareja(jid); if (!pareja) return null; prep('DELETE FROM matrimonios WHERE jid = ? OR pareja = ?').run(jid, jid); prep("INSERT INTO historial_matrimonio (jid, pareja, tipo) VALUES (?, ?, 'divorcio')").run(jid, pareja); return pareja }
+export function proponerMatrimonio(desde, para) { prep("INSERT INTO matrimonio_pendiente (tipo, desde, para) VALUES ('boda', ?, ?)").run(desde, para); return true }
+export function proponerDivorcio(desde) { const pareja = obtenerPareja(desde); if (!pareja) return false; prep("INSERT INTO matrimonio_pendiente (tipo, desde, para) VALUES ('divorcio', ?, ?)").run(desde, pareja); return true }
+export function pendienteMatrimonio(jid) { return prep("SELECT * FROM matrimonio_pendiente WHERE tipo = 'boda' AND para = ?").get(jid) ?? null }
+export function pendienteDivorcio(jid) { return prep("SELECT * FROM matrimonio_pendiente WHERE tipo = 'divorcio' AND para = ?").get(jid) ?? null }
+export function aceptarMatrimonio(jid) { const p = pendienteMatrimonio(jid); if (!p) return null; prep("DELETE FROM matrimonio_pendiente WHERE tipo = 'boda' AND desde = ? AND para = ?").run(p.desde, jid); casarse(p.desde, jid); casarse(jid, p.desde); return p.desde }
+export function aceptarDivorcio(jid) { const p = pendienteDivorcio(jid); if (!p) return null; prep("DELETE FROM matrimonio_pendiente WHERE tipo = 'divorcio' AND desde = ? AND para = ?").run(p.desde, jid); divorciarse(p.desde); return p.desde }
+export function historialMatrimonio(jid, limite = 10) { return prep('SELECT * FROM historial_matrimonio WHERE jid = ? ORDER BY id DESC LIMIT ?').all(jid, limite) }
 
 // Advertencias
-export function registrarAdvertencia(grupo, jid, razon = '', ejecutor = '') { const res = db.prepare('INSERT INTO advertencias (grupo, jid, razon, ejecutor) VALUES (?,?,?,?)').run(grupo, jid, String(razon || ''), String(ejecutor || '')); return Number(res.lastInsertRowid) }
-export function contarAdvertencias(grupo, jid) { return Number(db.prepare('SELECT COUNT(*) AS n FROM advertencias WHERE grupo = ? AND jid = ?').get(grupo, jid)?.n ?? 0) }
-export function listarAdvertencias(grupo, jid, limite = 20) { return db.prepare('SELECT * FROM advertencias WHERE grupo = ? AND jid = ? ORDER BY id DESC LIMIT ?').all(grupo, jid, limite) }
+export function registrarAdvertencia(grupo, jid, razon = '', ejecutor = '') { const res = prep('INSERT INTO advertencias (grupo, jid, razon, ejecutor) VALUES (?,?,?,?)').run(grupo, jid, String(razon || ''), String(ejecutor || '')); return Number(res.lastInsertRowid) }
+export function contarAdvertencias(grupo, jid) { return Number(prep('SELECT COUNT(*) AS n FROM advertencias WHERE grupo = ? AND jid = ?').get(grupo, jid)?.n ?? 0) }
+export function listarAdvertencias(grupo, jid, limite = 20) { return prep('SELECT * FROM advertencias WHERE grupo = ? AND jid = ? ORDER BY id DESC LIMIT ?').all(grupo, jid, limite) }
 export function limiteAdvertencias(grupo) { const valor = obtenerAjuste(`warnlimite:${grupo}`); const n = Number(valor); return n >= 1 ? Math.floor(n) : 3 }
 export function configurarLimiteAdvertencias(grupo, limite) { const n = Math.max(1, Math.floor(Number(limite))); guardarAjuste(`warnlimite:${grupo}`, n); return n }
-export function borrarAdvertencias(grupo, jid) { return db.prepare('DELETE FROM advertencias WHERE grupo = ? AND jid = ?').run(grupo, jid).changes }
+export function borrarAdvertencias(grupo, jid) { return prep('DELETE FROM advertencias WHERE grupo = ? AND jid = ?').run(grupo, jid).changes }
 
 // Palabras prohibidas
-export function agregarPalabraProhibida(chat, palabra) { const p = String(palabra || '').trim().toLowerCase(); if (!p) return false; try { db.prepare('INSERT INTO palabras_prohibidas (chat, palabra) VALUES (?, ?)').run(chat, p); return true } catch { return false } }
-export function quitarPalabraProhibida(chat, palabra) { const p = String(palabra || '').trim().toLowerCase(); if (!p) return 0; return db.prepare('DELETE FROM palabras_prohibidas WHERE chat = ? AND palabra = ?').run(chat, p).changes }
-export function listarPalabrasProhibidas(chat) { return db.prepare('SELECT palabra FROM palabras_prohibidas WHERE chat = ? ORDER BY palabra ASC').all(chat).map((r) => r.palabra) }
-export function limpiarPalabrasProhibidas(chat) { return db.prepare('DELETE FROM palabras_prohibidas WHERE chat = ?').run(chat).changes }
+export function agregarPalabraProhibida(chat, palabra) { const p = String(palabra || '').trim().toLowerCase(); if (!p) return false; try { prep('INSERT INTO palabras_prohibidas (chat, palabra) VALUES (?, ?)').run(chat, p); return true } catch { return false } }
+export function quitarPalabraProhibida(chat, palabra) { const p = String(palabra || '').trim().toLowerCase(); if (!p) return 0; return prep('DELETE FROM palabras_prohibidas WHERE chat = ? AND palabra = ?').run(chat, p).changes }
+export function listarPalabrasProhibidas(chat) { return prep('SELECT palabra FROM palabras_prohibidas WHERE chat = ? ORDER BY palabra ASC').all(chat).map((r) => r.palabra) }
+export function limpiarPalabrasProhibidas(chat) { return prep('DELETE FROM palabras_prohibidas WHERE chat = ?').run(chat).changes }
 export function palabraProhibidaEn(chat, texto) {
   if (!texto) return null
   const norm = String(texto).toLowerCase()
@@ -529,12 +569,12 @@ export function palabraProhibidaEn(chat, texto) {
 // Recarga
 
 // Anti-eliminar mensajes
-export function setAntiDelete(chat, activo) { db.prepare('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').run('anti_delete:' + chat, activo ? '1' : '0'); return Boolean(activo) }
-export function getAntiDelete(chat) { const v = db.prepare('SELECT valor FROM ajustes WHERE clave = ?').get('anti_delete:' + chat)?.valor; return String(v) === '1' }
-export function limpiarAntiDelete(chat) { db.prepare('DELETE FROM ajustes WHERE clave = ?').run('anti_delete:' + chat) }
+export function setAntiDelete(chat, activo) { prep('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor').run('anti_delete:' + chat, activo ? '1' : '0'); return Boolean(activo) }
+export function getAntiDelete(chat) { const v = prep('SELECT valor FROM ajustes WHERE clave = ?').get('anti_delete:' + chat)?.valor; return String(v) === '1' }
+export function limpiarAntiDelete(chat) { prep('DELETE FROM ajustes WHERE clave = ?').run('anti_delete:' + chat) }
 
 // Gacha personajes
-export function listarPersonajesGacha() { return db.prepare('SELECT * FROM gacha_personajes').all() }
+export function listarPersonajesGacha() { return prep('SELECT * FROM gacha_personajes').all() }
 
 /**
  * Anota una tirada y mueve los dos contadores de garantia.
@@ -555,7 +595,7 @@ export function registrarRollGacha(jid, rareza = 'comun') {
   const media = rareza === 'epico' || rareza === 'legendario' || rareza === 'mitico'
   const alta = rareza === 'legendario' || rareza === 'mitico'
 
-  db.prepare(`
+  prep(`
     INSERT INTO gacha_stats (jid, rolls, pity, pity_alto, ultimo_roll)
     VALUES (?, 1, ?, ?, datetime('now','localtime'))
     ON CONFLICT(jid) DO UPDATE SET
@@ -580,35 +620,35 @@ export function statsGacha(jid) {
   }
 }
 export function ventaDePersonajeActiva() { return null }
-export function setImagenPersonaje(id, url) { db.prepare('UPDATE gacha_personajes SET imagen = ? WHERE id = ?').run(url, id) }
+export function setImagenPersonaje(id, url) { prep('UPDATE gacha_personajes SET imagen = ? WHERE id = ?').run(url, id) }
 
 // Registrar accion
-export function registrarAccion(grupo, jid, accion, motivo = '', ejecutor = '') { try { db.prepare('INSERT INTO moderacion (grupo, jid, accion, motivo, ejecutor) VALUES (?,?,?,?,?)').run(grupo, jid, accion, motivo, ejecutor) } catch {} }
+export function registrarAccion(grupo, jid, accion, motivo = '', ejecutor = '') { try { prep('INSERT INTO moderacion (grupo, jid, accion, motivo, ejecutor) VALUES (?,?,?,?,?)').run(grupo, jid, accion, motivo, ejecutor) } catch {} }
 
 // Ahorcado / adivinar
-export function guardarAhorcado(grupo, estado) { db.prepare('DELETE FROM ahorcado WHERE grupo = ?').run(grupo); db.prepare('INSERT INTO ahorcado (grupo, estado) VALUES (?, ?)').run(grupo, JSON.stringify(estado)) }
-export function obtenerAhorcado(grupo) { const r = db.prepare('SELECT estado FROM ahorcado WHERE grupo = ? ORDER BY creado_en DESC LIMIT 1').get(grupo); try { return r ? JSON.parse(r.estado) : null } catch { return null } }
-export function borrarAhorcado(grupo) { db.prepare('DELETE FROM ahorcado WHERE grupo = ?').run(grupo) }
+export function guardarAhorcado(grupo, estado) { prep('DELETE FROM ahorcado WHERE grupo = ?').run(grupo); prep('INSERT INTO ahorcado (grupo, estado) VALUES (?, ?)').run(grupo, JSON.stringify(estado)) }
+export function obtenerAhorcado(grupo) { const r = prep('SELECT estado FROM ahorcado WHERE grupo = ? ORDER BY creado_en DESC LIMIT 1').get(grupo); try { return r ? JSON.parse(r.estado) : null } catch { return null } }
+export function borrarAhorcado(grupo) { prep('DELETE FROM ahorcado WHERE grupo = ?').run(grupo) }
 
 // Poker (una mesa activa por chat)
-export function guardarPoker(chat, estado) { db.prepare('DELETE FROM poker WHERE chat = ?').run(chat); db.prepare('INSERT INTO poker (chat, estado) VALUES (?, ?)').run(chat, JSON.stringify(estado)) }
-export function obtenerPoker(chat) { const r = db.prepare('SELECT estado FROM poker WHERE chat = ? ORDER BY creado_en DESC LIMIT 1').get(chat); try { return r ? JSON.parse(r.estado) : null } catch { return null } }
-export function borrarPoker(chat) { db.prepare('DELETE FROM poker WHERE chat = ?').run(chat) }
-export function todasLasPoker() { return db.prepare('SELECT chat, estado FROM poker').all() }
-export function guardarAdivinar(jid, numero, maximo, intentos = 0) { db.prepare('INSERT INTO adivinar (jid, numero, maximo, intentos) VALUES (?,?,?,?)').run(jid, numero, maximo, intentos) }
-export function obtenerAdivinar(jid) { return db.prepare('SELECT * FROM adivinar WHERE jid = ?').get(jid) ?? null }
-export function borrarAdivinar(jid) { db.prepare('DELETE FROM adivinar WHERE jid = ?').run(jid) }
+export function guardarPoker(chat, estado) { prep('DELETE FROM poker WHERE chat = ?').run(chat); prep('INSERT INTO poker (chat, estado) VALUES (?, ?)').run(chat, JSON.stringify(estado)) }
+export function obtenerPoker(chat) { const r = prep('SELECT estado FROM poker WHERE chat = ? ORDER BY creado_en DESC LIMIT 1').get(chat); try { return r ? JSON.parse(r.estado) : null } catch { return null } }
+export function borrarPoker(chat) { prep('DELETE FROM poker WHERE chat = ?').run(chat) }
+export function todasLasPoker() { return prep('SELECT chat, estado FROM poker').all() }
+export function guardarAdivinar(jid, numero, maximo, intentos = 0) { prep('INSERT INTO adivinar (jid, numero, maximo, intentos) VALUES (?,?,?,?)').run(jid, numero, maximo, intentos) }
+export function obtenerAdivinar(jid) { return prep('SELECT * FROM adivinar WHERE jid = ?').get(jid) ?? null }
+export function borrarAdivinar(jid) { prep('DELETE FROM adivinar WHERE jid = ?').run(jid) }
 
 // Notas
 
 // Tiradas
-export function registrarTirada(jid, resultado) { const r = db.prepare('INSERT INTO tiradas (jid, resultado) VALUES (?, ?)').run(jid, resultado); return Number(r.lastInsertRowid) }
-export function statsTiradas(jid) { return db.prepare('SELECT COUNT(*) AS total FROM tiradas WHERE jid = ?').get(jid) ?? { total: 0 } }
+export function registrarTirada(jid, resultado) { const r = prep('INSERT INTO tiradas (jid, resultado) VALUES (?, ?)').run(jid, resultado); return Number(r.lastInsertRowid) }
+export function statsTiradas(jid) { return prep('SELECT COUNT(*) AS total FROM tiradas WHERE jid = ?').get(jid) ?? { total: 0 } }
 
 // Sugerencias
-export function crearSugerencia(jid, texto) { const r = db.prepare('INSERT INTO sugerencias (jid, texto) VALUES (?, ?)').run(jid, texto); return Number(r.lastInsertRowid) }
-export function listarSugerencias(limite = 10) { return db.prepare('SELECT * FROM sugerencias ORDER BY id DESC LIMIT ?').all(limite) }
-export function contarSugerencias() { return Number(db.prepare('SELECT COUNT(*) AS n FROM sugerencias').get()?.n ?? 0) }
+export function crearSugerencia(jid, texto) { const r = prep('INSERT INTO sugerencias (jid, texto) VALUES (?, ?)').run(jid, texto); return Number(r.lastInsertRowid) }
+export function listarSugerencias(limite = 10) { return prep('SELECT * FROM sugerencias ORDER BY id DESC LIMIT ?').all(limite) }
+export function contarSugerencias() { return Number(prep('SELECT COUNT(*) AS n FROM sugerencias').get()?.n ?? 0) }
 
 // Advertencias por grupo (lista general)
 export function advertenciasPorGrupo(grupo) {
@@ -623,28 +663,28 @@ export function advertenciasPorGrupo(grupo) {
 // Bot primario del grupo
 export function primarioDe(grupo) { return obtenerAjuste(`primario:${grupo}`) }
 export function configurarPrimario(grupo, jid) { guardarAjuste(`primario:${grupo}`, String(jid || '')); return jid }
-export function quitarPrimario(grupo) { db.prepare('DELETE FROM ajustes WHERE clave = ?').run(`primario:${grupo}`) }
+export function quitarPrimario(grupo) { prep('DELETE FROM ajustes WHERE clave = ?').run(`primario:${grupo}`) }
 
 // Config gacha
-export function obtenerConfigGacha(chat) { let row = db.prepare('SELECT * FROM gacha_config WHERE grupo = ?').get(chat); if (!row) { db.prepare('INSERT INTO gacha_config (grupo) VALUES (?)').run(chat); row = db.prepare('SELECT * FROM gacha_config WHERE grupo = ?').get(chat) }; return row }
-export function setConfigGacha(chat, cfg = {}) { db.prepare('INSERT INTO gacha_config (grupo, coste, cooldown) VALUES (?,?,?) ON CONFLICT(grupo) DO UPDATE SET coste=excluded.coste, cooldown=excluded.cooldown').run(chat, cfg.coste ?? 50, cfg.cooldown ?? 30); return db.prepare('SELECT * FROM gacha_config WHERE grupo = ?').get(chat) }
+export function obtenerConfigGacha(chat) { let row = prep('SELECT * FROM gacha_config WHERE grupo = ?').get(chat); if (!row) { prep('INSERT INTO gacha_config (grupo) VALUES (?)').run(chat); row = prep('SELECT * FROM gacha_config WHERE grupo = ?').get(chat) }; return row }
+export function setConfigGacha(chat, cfg = {}) { prep('INSERT INTO gacha_config (grupo, coste, cooldown) VALUES (?,?,?) ON CONFLICT(grupo) DO UPDATE SET coste=excluded.coste, cooldown=excluded.cooldown').run(chat, cfg.coste ?? 50, cfg.cooldown ?? 30); return prep('SELECT * FROM gacha_config WHERE grupo = ?').get(chat) }
 
 // Inventario gacha
-export function agregarAlInventario(jid, personajeId, cantidad = 1) { db.prepare('INSERT INTO gacha_inventario (jid, personaje_id, cantidad) VALUES (?,?,?) ON CONFLICT(jid, personaje_id) DO UPDATE SET cantidad = cantidad + excluded.cantidad').run(jid, personajeId, cantidad); return { jid, personaje_id: personajeId, cantidad } }
-export function ultimoRollGacha(jid) { return db.prepare('SELECT ultimo_roll FROM gacha_stats WHERE jid = ?').get(jid)?.ultimo_roll ?? null }
+export function agregarAlInventario(jid, personajeId, cantidad = 1) { prep('INSERT INTO gacha_inventario (jid, personaje_id, cantidad) VALUES (?,?,?) ON CONFLICT(jid, personaje_id) DO UPDATE SET cantidad = cantidad + excluded.cantidad').run(jid, personajeId, cantidad); return { jid, personaje_id: personajeId, cantidad } }
+export function ultimoRollGacha(jid) { return prep('SELECT ultimo_roll FROM gacha_stats WHERE jid = ?').get(jid)?.ultimo_roll ?? null }
 
 // Historial grupo
 export function historialGrupo(grupo, limite = 10) { return [] }
 
 // Mensajes
-export function totalChats() { return Number(db.prepare('SELECT COUNT(DISTINCT jid) AS n FROM chats').get()?.n ?? 0) }
-export function totalMensajes() { return Number(db.prepare('SELECT COALESCE(SUM(cuenta),0) AS n FROM mensajes_grupo').get()?.n ?? 0) }
-export function obtenerMensajes(jid) { return Number(db.prepare('SELECT COALESCE(SUM(cuenta),0) AS n FROM mensajes_grupo WHERE chat = ?').get(jid)?.n ?? 0) }
+export function totalChats() { return Number(prep('SELECT COUNT(DISTINCT jid) AS n FROM chats').get()?.n ?? 0) }
+export function totalMensajes() { return Number(prep('SELECT COALESCE(SUM(cuenta),0) AS n FROM mensajes_grupo').get()?.n ?? 0) }
+export function obtenerMensajes(jid) { return Number(prep('SELECT COALESCE(SUM(cuenta),0) AS n FROM mensajes_grupo WHERE chat = ?').get(jid)?.n ?? 0) }
 
 // Sugerencias
 
 // Top economia
-export function topEconomia(limite = 10) { return db.prepare('SELECT jid, monedas, nivel, experiencia FROM economia ORDER BY monedas DESC, experiencia DESC LIMIT ?').all(limite) }
+export function topEconomia(limite = 10) { return prep('SELECT jid, monedas, nivel, experiencia FROM economia ORDER BY monedas DESC, experiencia DESC LIMIT ?').all(limite) }
 
 // Gacha stats
 
@@ -656,31 +696,31 @@ export function topEconomia(limite = 10) { return db.prepare('SELECT jid, moneda
 // ───────────── (stubs for missing) ─────────────
 
 export function obtenerPersonajeGacha(id) {
-  return db.prepare('SELECT * FROM gacha_personajes WHERE id = ?').get(id) ?? null
+  return prep('SELECT * FROM gacha_personajes WHERE id = ?').get(id) ?? null
 }
 export function personajePorNombre(nombre) {
   if (!nombre) return null
-  return db.prepare('SELECT * FROM gacha_personajes WHERE LOWER(nombre) = LOWER(?)').get(String(nombre).trim()) ?? null
+  return prep('SELECT * FROM gacha_personajes WHERE LOWER(nombre) = LOWER(?)').get(String(nombre).trim()) ?? null
 }
 export function tieneReclamado(jid, personajeId) {
-  return Boolean(db.prepare('SELECT 1 FROM gacha_claims WHERE jid = ? AND personaje_id = ?').get(jid, personajeId))
+  return Boolean(prep('SELECT 1 FROM gacha_claims WHERE jid = ? AND personaje_id = ?').get(jid, personajeId))
 }
 export function marcarFavorito(jid, personajeId) {
-  db.prepare('UPDATE gacha_claims SET favorito = 0 WHERE jid = ?').run(jid)
-  db.prepare('UPDATE gacha_claims SET favorito = 1 WHERE jid = ? AND personaje_id = ?').run(jid, personajeId)
+  prep('UPDATE gacha_claims SET favorito = 0 WHERE jid = ?').run(jid)
+  prep('UPDATE gacha_claims SET favorito = 1 WHERE jid = ? AND personaje_id = ?').run(jid, personajeId)
   return true
 }
 export function limpiarFavorito(jid) {
-  return db.prepare('UPDATE gacha_claims SET favorito = 0 WHERE jid = ? AND favorito = 1').run(jid).changes > 0
+  return prep('UPDATE gacha_claims SET favorito = 0 WHERE jid = ? AND favorito = 1').run(jid).changes > 0
 }
 export function favoritoGacha(jid) {
-  const row = db.prepare('SELECT gp.id, gp.nombre, gp.anime FROM gacha_claims gc JOIN gacha_personajes gp ON gp.id = gc.personaje_id WHERE gc.jid = ? AND gc.favorito = 1').get(jid)
+  const row = prep('SELECT gp.id, gp.nombre, gp.anime FROM gacha_claims gc JOIN gacha_personajes gp ON gp.id = gc.personaje_id WHERE gc.jid = ? AND gc.favorito = 1').get(jid)
   if (!row) return undefined
   return { id: row.id, nombre: row.nombre, anime: row.anime }
 }
 export function agregarPersonajeGacha({ nombre, anime, rareza, imagen = null, genero = null, favoritos = null, seriePop = null, importancia = null } = {}) {
   const valor = (RAREZAS && RAREZAS[rareza]?.valor) ?? 15
-  const r = db.prepare('INSERT INTO gacha_personajes (nombre, anime, rareza, valor, imagen, genero, favoritos, serie_pop, importancia) VALUES (?,?,?,?,?,?,?,?,?)').run(nombre, anime, rareza, valor, imagen, genero ?? '', favoritos, seriePop, importancia)
+  const r = prep('INSERT INTO gacha_personajes (nombre, anime, rareza, valor, imagen, genero, favoritos, serie_pop, importancia) VALUES (?,?,?,?,?,?,?,?,?)').run(nombre, anime, rareza, valor, imagen, genero ?? '', favoritos, seriePop, importancia)
   return Number(r.lastInsertRowid)
 }
 
@@ -689,22 +729,22 @@ export function agregarPersonajeGacha({ nombre, anime, rareza, imagen = null, ge
  * personaje, popularidad de la serie e importancia dentro de ella).
  */
 export function actualizarRarezaPersonaje(id, rareza, valor, favoritos = null, { seriePop = null, importancia = null } = {}) {
-  db.prepare('UPDATE gacha_personajes SET rareza = ?, valor = ?, favoritos = ?, serie_pop = ?, importancia = ? WHERE id = ?').run(rareza, valor, favoritos, seriePop, importancia, id)
+  prep('UPDATE gacha_personajes SET rareza = ?, valor = ?, favoritos = ?, serie_pop = ?, importancia = ? WHERE id = ?').run(rareza, valor, favoritos, seriePop, importancia, id)
   return true
 }
 
 export function reclamarPersonaje(jid, personajeId, grupo = null) {
-  try { db.prepare('INSERT INTO gacha_claims (jid, personaje_id, grupo, favorito) VALUES (?,?,?,0)').run(jid, personajeId, grupo) } catch {}
+  try { prep('INSERT INTO gacha_claims (jid, personaje_id, grupo, favorito) VALUES (?,?,?,0)').run(jid, personajeId, grupo) } catch {}
   return true
 }
 
 export function iniciarAdivinar(jid, numero, maximo) {
-  db.prepare('DELETE FROM adivinar WHERE jid = ?').run(jid)
-  db.prepare('INSERT INTO adivinar (jid, numero, maximo, intentos) VALUES (?,?,?,0)').run(jid, numero, maximo)
+  prep('DELETE FROM adivinar WHERE jid = ?').run(jid)
+  prep('INSERT INTO adivinar (jid, numero, maximo, intentos) VALUES (?,?,?,0)').run(jid, numero, maximo)
   return obtenerAdivinar(jid)
 }
 export function sumarIntentoAdivinar(jid) {
-  db.prepare('UPDATE adivinar SET intentos = intentos + 1 WHERE jid = ?').run(jid)
+  prep('UPDATE adivinar SET intentos = intentos + 1 WHERE jid = ?').run(jid)
   return obtenerAdivinar(jid)
 }
 
@@ -726,11 +766,11 @@ export function quitarDominioPermitido(jid, dominio) {
   return configurarAntilink(jid, { whitelist: lista })
 }
 
-export function marcarRob(jid) { db.prepare("UPDATE economia SET ultimo_robo = datetime('now','localtime') WHERE jid = ?").run(jid) }
+export function marcarRob(jid) { prep("UPDATE economia SET ultimo_robo = datetime('now','localtime') WHERE jid = ?").run(jid) }
 
-export function marcarTrabajo(jid) { db.prepare("UPDATE economia SET ultimo_trabajo = datetime('now','localtime') WHERE jid = ?").run(jid) }
+export function marcarTrabajo(jid) { prep("UPDATE economia SET ultimo_trabajo = datetime('now','localtime') WHERE jid = ?").run(jid) }
 
-export function totalMonedas() { return Number(db.prepare('SELECT COALESCE(SUM(monedas),0) AS n FROM economia').get()?.n ?? 0) }
+export function totalMonedas() { return Number(prep('SELECT COALESCE(SUM(monedas),0) AS n FROM economia').get()?.n ?? 0) }
 
 export function transferirMonedas(desde, para, monto, tipo = 'pay', descripcion = 'Pago') {
   if (!monto || monto <= 0) return { ok: false, motivo: 'cantidad' }
@@ -741,14 +781,14 @@ export function transferirMonedas(desde, para, monto, tipo = 'pay', descripcion 
   return { ok: true }
 }
 
-export function ultimoRob(jid) { return db.prepare('SELECT ultimo_robo FROM economia WHERE jid = ?').get(jid)?.ultimo_robo ?? null }
+export function ultimoRob(jid) { return prep('SELECT ultimo_robo FROM economia WHERE jid = ?').get(jid)?.ultimo_robo ?? null }
 
 export function configGacha(jid) { return obtenerConfigGacha(jid) }
 
-export function contarPersonajesGacha() { return Number(db.prepare('SELECT COUNT(*) AS n FROM gacha_personajes').get()?.n ?? 0) }
+export function contarPersonajesGacha() { return Number(prep('SELECT COUNT(*) AS n FROM gacha_personajes').get()?.n ?? 0) }
 
 export function inventarioGacha(jid) {
-  return db.prepare('SELECT gi.*, gp.nombre, gp.anime, gp.rareza, gp.valor FROM gacha_inventario gi JOIN gacha_personajes gp ON gp.id = gi.personaje_id WHERE gi.jid = ?').all(jid)
+  return prep('SELECT gi.*, gp.nombre, gp.anime, gp.rareza, gp.valor FROM gacha_inventario gi JOIN gacha_personajes gp ON gp.id = gi.personaje_id WHERE gi.jid = ?').all(jid)
 }
 export function listarAnimesGacha() {
   const filas = db
@@ -779,58 +819,58 @@ export function listarAnimesGacha() {
   )
 }
 export function reclamacionesGacha(jid) {
-  return db.prepare('SELECT gc.*, gp.nombre, gp.anime, gp.rareza, gp.valor FROM gacha_claims gc JOIN gacha_personajes gp ON gp.id = gc.personaje_id WHERE gc.jid = ?').all(jid)
+  return prep('SELECT gc.*, gp.nombre, gp.anime, gp.rareza, gp.valor FROM gacha_claims gc JOIN gacha_personajes gp ON gp.id = gc.personaje_id WHERE gc.jid = ?').all(jid)
 }
 export function quitarReclamacion(jid, personajeId) {
-  return db.prepare('DELETE FROM gacha_claims WHERE jid = ? AND personaje_id = ?').run(jid, personajeId).changes
+  return prep('DELETE FROM gacha_claims WHERE jid = ? AND personaje_id = ?').run(jid, personajeId).changes
 }
 export function transferirReclamacion(desde, para, personajeId) {
-  db.prepare('UPDATE gacha_claims SET jid = ? WHERE jid = ? AND personaje_id = ?').run(para, desde, personajeId)
+  prep('UPDATE gacha_claims SET jid = ? WHERE jid = ? AND personaje_id = ?').run(para, desde, personajeId)
   return true
 }
 export function ponerEnVenta(jid, personajeId, precio, grupo = null) {
-  const r = db.prepare('INSERT INTO gacha_ventas (personaje_id, vendedor, precio, estado, grupo) VALUES (?,?,?,?,?)').run(personajeId, jid, precio, 'venta', grupo)
+  const r = prep('INSERT INTO gacha_ventas (personaje_id, vendedor, precio, estado, grupo) VALUES (?,?,?,?,?)').run(personajeId, jid, precio, 'venta', grupo)
   return Number(r.lastInsertRowid)
 }
 export function quitarDeVenta(jid, ventaId) {
-  return db.prepare("UPDATE gacha_ventas SET estado = 'cancelada' WHERE id = ? AND vendedor = ?").run(ventaId, jid).changes
+  return prep("UPDATE gacha_ventas SET estado = 'cancelada' WHERE id = ? AND vendedor = ?").run(ventaId, jid).changes
 }
 export function listarVentas(arg = null) {
   const grupo = (arg && typeof arg === 'object') ? (arg.grupo ?? null) : arg
   const limite = (arg && typeof arg === 'object') ? (arg.limite ?? 100) : 100
   if (grupo) {
-    return db.prepare("SELECT v.*, p.nombre AS personaje_nombre, p.anime AS personaje_anime FROM gacha_ventas v LEFT JOIN gacha_personajes p ON p.id = v.personaje_id WHERE v.estado = 'venta' AND v.grupo = ? LIMIT ?").all(grupo, limite)
+    return prep("SELECT v.*, p.nombre AS personaje_nombre, p.anime AS personaje_anime FROM gacha_ventas v LEFT JOIN gacha_personajes p ON p.id = v.personaje_id WHERE v.estado = 'venta' AND v.grupo = ? LIMIT ?").all(grupo, limite)
   }
-  return db.prepare("SELECT v.*, p.nombre AS personaje_nombre, p.anime AS personaje_anime FROM gacha_ventas v LEFT JOIN gacha_personajes p ON p.id = v.personaje_id WHERE v.estado = 'venta' LIMIT ?").all(limite)
+  return prep("SELECT v.*, p.nombre AS personaje_nombre, p.anime AS personaje_anime FROM gacha_ventas v LEFT JOIN gacha_personajes p ON p.id = v.personaje_id WHERE v.estado = 'venta' LIMIT ?").all(limite)
 }
 export function ventaPorId(id) {
-  return db.prepare("SELECT v.*, p.nombre AS personaje_nombre, p.anime AS personaje_anime FROM gacha_ventas v LEFT JOIN gacha_personajes p ON p.id = v.personaje_id WHERE v.id = ?").get(id) ?? null
+  return prep("SELECT v.*, p.nombre AS personaje_nombre, p.anime AS personaje_anime FROM gacha_ventas v LEFT JOIN gacha_personajes p ON p.id = v.personaje_id WHERE v.id = ?").get(id) ?? null
 }
 export function marcarVendido(ventaId, comprador) {
-  db.prepare("UPDATE gacha_ventas SET estado = 'vendida', comprador = ? WHERE id = ?").run(comprador, ventaId)
+  prep("UPDATE gacha_ventas SET estado = 'vendida', comprador = ? WHERE id = ?").run(comprador, ventaId)
   return true
 }
 export function votarPersonaje(jid, personajeId) {
   let nuevo = false
   try {
-    nuevo = db.prepare('INSERT INTO gacha_votos (personaje_id, jid) VALUES (?, ?)').run(personajeId, jid).changes > 0
+    nuevo = prep('INSERT INTO gacha_votos (personaje_id, jid) VALUES (?, ?)').run(personajeId, jid).changes > 0
   } catch {
     nuevo = false
   }
   // Solo el primer voto de cada usuario sube el valor del personaje
   if (nuevo) {
-    db.prepare('UPDATE gacha_personajes SET valor = valor + 5 WHERE id = ?').run(personajeId)
+    prep('UPDATE gacha_personajes SET valor = valor + 5 WHERE id = ?').run(personajeId)
   }
   return nuevo
 }
 export function votosPersonaje(personajeId) {
-  return Number(db.prepare('SELECT COUNT(*) AS n FROM gacha_votos WHERE personaje_id = ?').get(personajeId)?.n ?? 0)
+  return Number(prep('SELECT COUNT(*) AS n FROM gacha_votos WHERE personaje_id = ?').get(personajeId)?.n ?? 0)
 }
 export function topFavoritos(limite = 10) {
-  return db.prepare('SELECT gp.id, gp.nombre, gp.anime, COUNT(gc.jid) AS favs FROM gacha_claims gc JOIN gacha_personajes gp ON gp.id = gc.personaje_id WHERE gc.favorito = 1 GROUP BY gp.id ORDER BY favs DESC LIMIT ?').all(limite)
+  return prep('SELECT gp.id, gp.nombre, gp.anime, COUNT(gc.jid) AS favs FROM gacha_claims gc JOIN gacha_personajes gp ON gp.id = gc.personaje_id WHERE gc.favorito = 1 GROUP BY gp.id ORDER BY favs DESC LIMIT ?').all(limite)
 }
 export function topValor(limite = 10) {
-  return db.prepare(`
+  return prep(`
     SELECT gp.id, gp.nombre, gp.anime, gp.rareza, gp.valor,
            (SELECT COUNT(*) FROM gacha_votos g WHERE g.personaje_id = gp.id) AS votos
     FROM gacha_personajes gp
@@ -846,32 +886,32 @@ export function topValor(limite = 10) {
   `).all(limite)
 }
 export function guardarClaimMsg(jid, texto) {
-  db.prepare("INSERT INTO gacha_claimmsg (jid, texto) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET texto = excluded.texto, actualizado_en = datetime('now','localtime')").run(jid, texto)
+  prep("INSERT INTO gacha_claimmsg (jid, texto) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET texto = excluded.texto, actualizado_en = datetime('now','localtime')").run(jid, texto)
   return true
 }
 export function obtenerClaimMsg(jid) {
-  return db.prepare('SELECT texto FROM gacha_claimmsg WHERE jid = ?').get(jid)?.texto ?? null
+  return prep('SELECT texto FROM gacha_claimmsg WHERE jid = ?').get(jid)?.texto ?? null
 }
 export function quitarClaimMsg(jid) {
-  const r = db.prepare('DELETE FROM gacha_claimmsg WHERE jid = ?').run(jid)
+  const r = prep('DELETE FROM gacha_claimmsg WHERE jid = ?').run(jid)
   return r.changes > 0
 }
 
 export function setGeneroPersonaje(id, genero) {
-  db.prepare('UPDATE gacha_personajes SET genero = ? WHERE id = ?').run(genero, id)
+  prep('UPDATE gacha_personajes SET genero = ? WHERE id = ?').run(genero, id)
   return genero
 }
 export function setVideoPersonaje(id, url) {
-  const exists = db.prepare('SELECT id FROM gacha_personajes WHERE id = ?').get(id)
+  const exists = prep('SELECT id FROM gacha_personajes WHERE id = ?').get(id)
   if (!exists) return false
-  db.prepare('UPDATE gacha_personajes SET video = ? WHERE id = ?').run(url, id)
+  prep('UPDATE gacha_personajes SET video = ? WHERE id = ?').run(url, id)
   return true
 }
 
 // ───────────── UNO ─────────────
 /** Crea una partida de UNO y devuelve su id */
 export function crearPartidaUno({ grupo, creador = '', apuesta = 0 } = {}) {
-  const r = db.prepare(`
+  const r = prep(`
     INSERT INTO uno_partidas (grupo, estado, creador, apuesta, mazo, color, ultima, turno, direccion)
     VALUES (?, 'esperando', ?, ?, '[]', NULL, NULL, NULL, 1)
   `).run(grupo, creador || '', Math.max(0, Math.trunc(Number(apuesta) || 0)))
@@ -880,7 +920,7 @@ export function crearPartidaUno({ grupo, creador = '', apuesta = 0 } = {}) {
 
 /** Partida activa (esperando o jugando) de un grupo */
 export function partidaUnoActiva(grupo) {
-  return db.prepare(`
+  return prep(`
     SELECT id, grupo, estado, creador, apuesta, mazo, color, ultima, turno, direccion, creado_en
     FROM uno_partidas
     WHERE grupo = ? AND estado IN ('esperando', 'jugando')
@@ -891,7 +931,7 @@ export function partidaUnoActiva(grupo) {
 
 /** Partidas activas en las que participa un jugador (para jugar por privado) */
 export function partidasUnoDeJugador(jid) {
-  return db.prepare(`
+  return prep(`
     SELECT p.id, p.grupo, p.estado, p.creador, p.apuesta, p.mazo, p.color, p.ultima, p.turno, p.direccion, p.creado_en
     FROM uno_partidas p
     JOIN uno_jugadores j ON j.partida_id = p.id
@@ -914,13 +954,13 @@ export function actualizarPartidaUno(id, cambios = {}) {
   }
   if (!asignaciones.length) return false
   valores.push(id)
-  const r = db.prepare(`UPDATE uno_partidas SET ${asignaciones.join(', ')} WHERE id = ?`).run(...valores)
+  const r = prep(`UPDATE uno_partidas SET ${asignaciones.join(', ')} WHERE id = ?`).run(...valores)
   return r.changes > 0
 }
 
 /** Agrega un jugador a la partida (sin duplicarlo) */
 export function agregarJugadorUno(partidaId, jid, mano = []) {
-  db.prepare(`
+  prep(`
     INSERT INTO uno_jugadores (partida_id, jid, mano, puntos, pasado)
     VALUES (?, ?, ?, 0, 0)
     ON CONFLICT(partida_id, jid) DO NOTHING
@@ -930,7 +970,7 @@ export function agregarJugadorUno(partidaId, jid, mano = []) {
 
 /** Jugadores de una partida, en orden de entrada */
 export function jugadoresUno(partidaId) {
-  return db.prepare(`
+  return prep(`
     SELECT jid, mano, puntos, pasado
     FROM uno_jugadores
     WHERE partida_id = ?
@@ -945,34 +985,34 @@ export function jugadoresUno(partidaId) {
 
 /** Guarda la mano de un jugador */
 export function actualizarManoUno(partidaId, jid, mano) {
-  const r = db.prepare('UPDATE uno_jugadores SET mano = ? WHERE partida_id = ? AND jid = ?')
+  const r = prep('UPDATE uno_jugadores SET mano = ? WHERE partida_id = ? AND jid = ?')
     .run(JSON.stringify(Array.isArray(mano) ? mano : []), partidaId, jid)
   return r.changes > 0
 }
 
 /** Marca o desmarca a un jugador como pasado */
 export function marcarPasoUno(partidaId, jid, pasado) {
-  const r = db.prepare('UPDATE uno_jugadores SET pasado = ? WHERE partida_id = ? AND jid = ?')
+  const r = prep('UPDATE uno_jugadores SET pasado = ? WHERE partida_id = ? AND jid = ?')
     .run(pasado ? 1 : 0, partidaId, jid)
   return r.changes > 0
 }
 
 /** Quita a un jugador de la partida */
 export function quitarJugadorUno(partidaId, jid) {
-  const r = db.prepare('DELETE FROM uno_jugadores WHERE partida_id = ? AND jid = ?').run(partidaId, jid)
+  const r = prep('DELETE FROM uno_jugadores WHERE partida_id = ? AND jid = ?').run(partidaId, jid)
   return r.changes > 0
 }
 
 /** Termina o cancela una partida */
 export function terminarPartidaUno(partidaId, estado = 'terminada') {
-  const r = db.prepare('UPDATE uno_partidas SET estado = ? WHERE id = ?').run(estado, partidaId)
+  const r = prep('UPDATE uno_partidas SET estado = ? WHERE id = ?').run(estado, partidaId)
   return r.changes > 0
 }
 
 /** Ultimas partidas finalizadas */
 export function partidasUnoFinalizadas(limite = 10) {
   const tope = Math.max(1, Math.trunc(Number(limite) || 10))
-  return db.prepare(`
+  return prep(`
     SELECT id, grupo, estado, apuesta, creado_en
     FROM uno_partidas
     WHERE estado IN ('terminada', 'cancelada')
@@ -985,20 +1025,20 @@ export function partidasUnoFinalizadas(limite = 10) {
 export function sumarPuntosUno(partidaId, jid, puntos) {
   const suma = Math.max(0, Math.trunc(Number(puntos) || 0))
   if (!suma) return false
-  const r = db.prepare('UPDATE uno_jugadores SET puntos = puntos + ? WHERE partida_id = ? AND jid = ?')
+  const r = prep('UPDATE uno_jugadores SET puntos = puntos + ? WHERE partida_id = ? AND jid = ?')
     .run(suma, partidaId, jid)
   return r.changes > 0
 }
 
 /** Puntos acumulados de un jugador */
 export function puntosUno(jid) {
-  return Number(db.prepare('SELECT COALESCE(SUM(puntos), 0) AS total FROM uno_jugadores WHERE jid = ?').get(jid)?.total ?? 0)
+  return Number(prep('SELECT COALESCE(SUM(puntos), 0) AS total FROM uno_jugadores WHERE jid = ?').get(jid)?.total ?? 0)
 }
 
 /** Clasificacion global de UNO */
 export function topUno(limite = 10) {
   const tope = Math.max(1, Math.trunc(Number(limite) || 10))
-  return db.prepare(`
+  return prep(`
     SELECT jid, SUM(puntos) AS puntos
     FROM uno_jugadores
     GROUP BY jid
@@ -1008,10 +1048,10 @@ export function topUno(limite = 10) {
   `).all(tope)
 }
 
-export function borrarPersonajeGacha(id) { db.prepare('DELETE FROM gacha_personajes WHERE id = ?').run(id); db.prepare('DELETE FROM gacha_claims WHERE personaje_id = ?').run(id); db.prepare('DELETE FROM gacha_inventario WHERE personaje_id = ?').run(id) }
+export function borrarPersonajeGacha(id) { prep('DELETE FROM gacha_personajes WHERE id = ?').run(id); prep('DELETE FROM gacha_claims WHERE personaje_id = ?').run(id); prep('DELETE FROM gacha_inventario WHERE personaje_id = ?').run(id) }
 
 export function estadoPersonaje(id) {
-  const claim = db.prepare('SELECT jid FROM gacha_claims WHERE personaje_id = ? LIMIT 1').get(id)
+  const claim = prep('SELECT jid FROM gacha_claims WHERE personaje_id = ? LIMIT 1').get(id)
   return { dueno: claim?.jid ?? null }
 }
 
@@ -1019,10 +1059,10 @@ export function estadoPersonaje(id) {
 
 /** Perfil de rol; se crea con los valores base si no existe */
 export function obtenerRpg(jid) {
-  let fila = db.prepare('SELECT * FROM rpg_perfil WHERE jid = ?').get(jid)
+  let fila = prep('SELECT * FROM rpg_perfil WHERE jid = ?').get(jid)
   if (!fila) {
-    db.prepare('INSERT INTO rpg_perfil (jid) VALUES (?)').run(jid)
-    fila = db.prepare('SELECT * FROM rpg_perfil WHERE jid = ?').get(jid)
+    prep('INSERT INTO rpg_perfil (jid) VALUES (?)').run(jid)
+    fila = prep('SELECT * FROM rpg_perfil WHERE jid = ?').get(jid)
   }
   return fila
 }
@@ -1033,14 +1073,14 @@ export function guardarRpg(jid, campos) {
   const permitidos = ['clase', 'hp', 'hp_max', 'ataque', 'defensa', 'nivel', 'xp']
   for (const [campo, valor] of Object.entries(campos || {})) {
     if (!permitidos.includes(campo)) continue
-    db.prepare(`UPDATE rpg_perfil SET ${campo} = ? WHERE jid = ?`).run(valor, jid)
+    prep(`UPDATE rpg_perfil SET ${campo} = ? WHERE jid = ?`).run(valor, jid)
   }
   return obtenerRpg(jid)
 }
 
 /** Suma items al inventario */
 export function darItem(jid, item, cantidad = 1) {
-  db.prepare('INSERT INTO rpg_inventario (jid, item, cantidad) VALUES (?, ?, ?) ON CONFLICT(jid, item) DO UPDATE SET cantidad = cantidad + excluded.cantidad').run(jid, item, cantidad)
+  prep('INSERT INTO rpg_inventario (jid, item, cantidad) VALUES (?, ?, ?) ON CONFLICT(jid, item) DO UPDATE SET cantidad = cantidad + excluded.cantidad').run(jid, item, cantidad)
   return cantidadDeItem(jid, item)
 }
 
@@ -1048,24 +1088,24 @@ export function darItem(jid, item, cantidad = 1) {
 export function quitarItem(jid, item, cantidad = 1) {
   const actual = cantidadDeItem(jid, item)
   if (actual < cantidad) return false
-  if (actual === cantidad) db.prepare('DELETE FROM rpg_inventario WHERE jid = ? AND item = ?').run(jid, item)
-  else db.prepare('UPDATE rpg_inventario SET cantidad = cantidad - ? WHERE jid = ? AND item = ?').run(cantidad, jid, item)
+  if (actual === cantidad) prep('DELETE FROM rpg_inventario WHERE jid = ? AND item = ?').run(jid, item)
+  else prep('UPDATE rpg_inventario SET cantidad = cantidad - ? WHERE jid = ? AND item = ?').run(cantidad, jid, item)
   return true
 }
 
 export function cantidadDeItem(jid, item) {
-  return Number(db.prepare('SELECT cantidad FROM rpg_inventario WHERE jid = ? AND item = ?').get(jid, item)?.cantidad ?? 0)
+  return Number(prep('SELECT cantidad FROM rpg_inventario WHERE jid = ? AND item = ?').get(jid, item)?.cantidad ?? 0)
 }
 
 export function listarInventario(jid) {
-  return db.prepare('SELECT item, cantidad FROM rpg_inventario WHERE jid = ? AND cantidad > 0 ORDER BY item').all(jid)
+  return prep('SELECT item, cantidad FROM rpg_inventario WHERE jid = ? AND cantidad > 0 ORDER BY item').all(jid)
 }
 
 /** Ultima vez que abrio una caja ('diaria', 'semanal', 'mensual', 'cofre') */
 export function ultimoCofre(jid, caja) {
-  return db.prepare('SELECT ultimo FROM rpg_cofres WHERE jid = ? AND caja = ?').get(jid, caja)?.ultimo ?? null
+  return prep('SELECT ultimo FROM rpg_cofres WHERE jid = ? AND caja = ?').get(jid, caja)?.ultimo ?? null
 }
 
 export function marcarCofre(jid, caja) {
-  db.prepare("INSERT INTO rpg_cofres (jid, caja, ultimo) VALUES (?, ?, datetime('now','localtime')) ON CONFLICT(jid, caja) DO UPDATE SET ultimo = excluded.ultimo").run(jid, caja)
+  prep("INSERT INTO rpg_cofres (jid, caja, ultimo) VALUES (?, ?, datetime('now','localtime')) ON CONFLICT(jid, caja) DO UPDATE SET ultimo = excluded.ultimo").run(jid, caja)
 }

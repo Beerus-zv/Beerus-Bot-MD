@@ -8,7 +8,7 @@
  * Ademas de los multiplicadores, cada donante entra automaticamente al
  * club VIP.
  */
-import { db, registrarDonor, quitarDonor, listarDonores, nivelDonor, obtenerUsuario } from '../database/db.js'
+import { db, registrarDonor, quitarDonor, listarDonores, nivelDonor, obtenerUsuario, prep } from '../database/db.js'
 import { esOwnerMsg, lidParaPN } from '../lib/owner.js'
 import { CONTACTO } from '../config.js'
 
@@ -78,11 +78,11 @@ export default async ({ sock, jid, msg, args, sender, esGrupo }) => {
     const lid = lidParaPN(objetivo)
     if (lid && lid !== objetivo) registrarDonor(`${lid}@lid`, nivel, 0)
     // El donante entra automaticamente al club VIP
-    db.prepare(`INSERT INTO vip (jid, rango) VALUES (?, 'vip') ON CONFLICT(jid) DO NOTHING`).run(destino)
+    prep(`INSERT INTO vip (jid, rango) VALUES (?, 'vip') ON CONFLICT(jid) DO NOTHING`).run(destino)
     if (lid && lid !== objetivo) {
-      db.prepare(`INSERT INTO vip (jid, rango) VALUES (?, 'vip') ON CONFLICT(jid) DO NOTHING`).run(`${lid}@lid`)
+      prep(`INSERT INTO vip (jid, rango) VALUES (?, 'vip') ON CONFLICT(jid) DO NOTHING`).run(`${lid}@lid`)
     }
-    db.prepare(`INSERT INTO vip_log (jid, accion, razon) VALUES (?, 'add', 'Donante registrado')`).run(destino)
+    prep(`INSERT INTO vip_log (jid, accion, razon) VALUES (?, 'add', 'Donante registrado')`).run(destino)
     const impacto = nivel >= 2 ? 'x3 oro y x3 xp' : 'x2 oro y x2 xp'
     const nombre = obtenerUsuario(destino)?.nombre || `+${objetivo}`
     return await sock.sendMessage(jid, {

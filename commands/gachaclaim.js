@@ -1,4 +1,4 @@
-import { db, tieneReclamado, reclamarPersonaje, obtenerClaimMsg, anadirExperiencia } from '../database/db.js'
+import { db, tieneReclamado, reclamarPersonaje, obtenerClaimMsg, anadirExperiencia, prep } from '../database/db.js'
 import { recargaActiva } from '../lib/economia.js'
 import { buscarOImportar } from '../lib/gacha-internet.js'
 import { formatearFicha } from '../lib/gacha.js'
@@ -50,7 +50,7 @@ export default async ({ sock, jid, msg, args, sender, esGrupo }) => {
   reclamarPersonaje(sender, personaje.id, null)
 
   // Marcar cooldown de 2 semanas
-  db.prepare('INSERT INTO recarga (jid, comando, ultimo) VALUES (?, ?, datetime(\'now\',\'localtime\')) ON CONFLICT(jid, comando) DO UPDATE SET ultimo = excluded.ultimo').run(sender, 'vip_gachaclaim')
+  prep('INSERT INTO recarga (jid, comando, ultimo) VALUES (?, ?, datetime(\'now\',\'localtime\')) ON CONFLICT(jid, comando) DO UPDATE SET ultimo = excluded.ultimo').run(sender, 'vip_gachaclaim')
 
   const mensajePropio = obtenerClaimMsg(sender)
   const texto =

@@ -1,4 +1,4 @@
-import { db, sumarMonedas, anadirExperiencia } from '../database/db.js'
+import { db, sumarMonedas, anadirExperiencia, prep } from '../database/db.js'
 import { asegurarOwnerVip } from '../lib/owner.js'
 import { jidsDe, filaVip, esVip } from '../lib/vip.js'
 
@@ -35,8 +35,8 @@ export default async ({ sock, jid, msg, sender }) => {
   anadirExperiencia(sender, XP)
 
   // El cooldown se marca en la fila que realmente coincidio (PN o LID)
-  db.prepare("UPDATE vip SET ultimo_boost = datetime('now','localtime') WHERE jid = ?").run(fila.jid)
-  db.prepare('INSERT INTO vip_log (jid, accion, razon) VALUES (?, ?, ?)').run(fila.jid, 'vip_boost', 'Uso boost semanal')
+  prep("UPDATE vip SET ultimo_boost = datetime('now','localtime') WHERE jid = ?").run(fila.jid)
+  prep('INSERT INTO vip_log (jid, accion, razon) VALUES (?, ?, ?)').run(fila.jid, 'vip_boost', 'Uso boost semanal')
 
   await sock.sendMessage(jid, {
     text: `👑 *VIP BOOST ACTIVADO*\n+${MONEDAS} monedas\n+${XP} experiencia\n⏱️ Siguiente uso: en 7 días`,
