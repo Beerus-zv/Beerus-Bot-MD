@@ -1666,6 +1666,24 @@ seccion('Ver una vez')
     mal('el ptv no se mapea a video')
   }
 
+  // Una foto normal no es de ver una vez. Antes el criterio era "tiene url y se
+  // puede descargar", asi que el bot bajaba a disco toda la multimedia del chat
+  // y la guardaba en el cache antes de saber si era un comando.
+  const fotoNormal = veruna.esCandidatoVerUnaVez({
+    key: {},
+    message: { imageMessage: { url: 'https://mmg.whatsapp.net/x', mimetype: 'image/jpeg' } },
+  })
+  const videoNormal = veruna.esCandidatoVerUnaVez({
+    key: {},
+    message: { videoMessage: { url: 'https://mmg.whatsapp.net/y', mimetype: 'video/mp4' } },
+  })
+  const textoNormal = veruna.esCandidatoVerUnaVez({ key: {}, message: { conversation: 'hola' } })
+  if (!fotoNormal && !videoNormal && !textoNormal) {
+    ok('una foto o video normal no se descarga como ver una vez')
+  } else {
+    mal('se descarga multimedia normal', `foto=${fotoNormal} video=${videoNormal} texto=${textoNormal}`)
+  }
+
   // La captura tiene que correr al recibir, no al pedir el revelado
   if (indiceFuente.includes('capturarVerUnaVez(sock, msg)')) {
     ok('index.js guarda el ver una vez apenas llega')
